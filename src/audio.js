@@ -38,7 +38,31 @@ const MENU_SONG = {
   style: 'menu',
 };
 
-const SONGS = { race: RACE_SONG, menu: MENU_SONG };
+const RACE_SUNSET_SONG = {
+  bpm: 132,
+  bars: [
+    { root: 45, chord: [57, 60, 64, 67], mel: [[0, 76, 3], [4, 79, 2], [6, 81, 2], [8, 79, 2], [10, 76, 2], [12, 74, 4]] },
+    { root: 41, chord: [53, 57, 60, 64], mel: [[0, 72, 2], [2, 76, 2], [4, 79, 4], [8, 77, 2], [10, 76, 2], [12, 72, 4]] },
+    { root: 43, chord: [55, 59, 62, 67], mel: [[0, 74, 3], [4, 79, 2], [6, 83, 2], [8, 81, 2], [10, 79, 2], [12, 74, 4]] },
+    { root: 40, chord: [52, 55, 59, 62], mel: [[0, 71, 2], [2, 74, 2], [4, 76, 2], [6, 79, 2], [8, 83, 4], [12, 79, 4]], fill: true },
+  ],
+  bassPattern: [0, 0, 12, 7, 0, 10, 12, 7],
+  style: 'sunset',
+};
+
+const RACE_NIGHT_SONG = {
+  bpm: 158,
+  bars: [
+    { root: 33, chord: [57, 60, 64], mel: [[0, 81, 2], [2, 84, 2], [4, 88, 2], [6, 84, 2], [8, 83, 2], [10, 79, 2], [12, 76, 4]] },
+    { root: 29, chord: [53, 57, 60], mel: [[0, 77, 2], [2, 81, 2], [4, 84, 2], [6, 88, 2], [8, 86, 2], [10, 84, 2], [12, 81, 4]] },
+    { root: 36, chord: [60, 64, 67], mel: [[0, 79, 2], [2, 84, 2], [4, 88, 3], [7, 86, 1], [8, 84, 2], [10, 81, 2], [12, 79, 4]] },
+    { root: 31, chord: [55, 59, 62], mel: [[0, 83, 2], [2, 86, 2], [4, 83, 2], [6, 79, 2], [8, 81, 2], [10, 83, 2], [12, 86, 4]], fill: true },
+  ],
+  bassPattern: [0, 12, 0, 12, 0, 12, 7, 12],
+  style: 'night',
+};
+
+const SONGS = { race: RACE_SONG, race_day: RACE_SONG, race_sunset: RACE_SUNSET_SONG, race_night: RACE_NIGHT_SONG, menu: MENU_SONG };
 
 export class AudioEngine {
   constructor() {
@@ -116,12 +140,15 @@ export class AudioEngine {
     this.engFilter.connect(this.engAm); this.engAm.connect(this.engGain); this.engGain.connect(this.sfxGain);
     for (const o of [this.engA, this.engB, this.engSub, this.engLfo]) o.start();
 
-    // -- drift screech: looping noise through a resonant bandpass
+    // -- drift screech: looping noise through a resonant bandpass + subtle charge-tuned harmonic whine
     this.drSrc = ctx.createBufferSource(); this.drSrc.buffer = this.noiseBuf; this.drSrc.loop = true;
     this.drFilter = ctx.createBiquadFilter(); this.drFilter.type = 'bandpass'; this.drFilter.frequency.value = 1500; this.drFilter.Q.value = 6;
     this.drGain = ctx.createGain(); this.drGain.gain.value = 0;
     this.drSrc.connect(this.drFilter); this.drFilter.connect(this.drGain); this.drGain.connect(this.sfxGain);
-    this.drSrc.start();
+    this.drWhine = ctx.createOscillator(); this.drWhine.type = 'triangle'; this.drWhine.frequency.value = 260;
+    this.drWhineGain = ctx.createGain(); this.drWhineGain.gain.value = 0;
+    this.drWhine.connect(this.drWhineGain); this.drWhineGain.connect(this.sfxGain);
+    this.drSrc.start(); this.drWhine.start();
 
     // -- music scheduler
     this._step = 0; this._nextTime = 0;
@@ -219,13 +246,18 @@ export class AudioEngine {
       this.engLfo.frequency.setTargetAtTime(10 + sp * 0.6, t, 0.1);
       this.engFilter.frequency.setTargetAtTime(260 + sp * 45 + (boosting ? 900 : 0), t, 0.08);
       this.engGain.gain.setTargetAtTime(0.13 + Math.min(sp, 40) * 0.0016, t, 0.1);
-      // drift screech
+      // charge-tuned drift screech + rising harmonic tension whine
       const drifting = player.drifting && sp > 6 && !player.airborne;
-      this.drGain.gain.setTargetAtTime(drifting ? 0.06 : 0, t, drifting ? 0.04 : 0.08);
-      this.drFilter.frequency.setTargetAtTime(1300 + (player.driftLevel || 0) * 280 + Math.sin(t * 13) * 120, t, 0.05);
+      const lvl = player.driftLevel || 0;
+      this.drGain.gain.setTargetAtTime(drifting ? (0.055 + lvl * 0.018) : 0, t, drifting ? 0.04 : 0.08);
+      this.drFilter.frequency.setTargetAtTime(1250 + lvl * 420 + Math.sin(t * 15) * 110, t, 0.045);
+      this.drFilter.Q.setTargetAtTime(5.5 + lvl * 2.2, t, 0.05);
+      this.drWhineGain?.gain.setTargetAtTime(drifting && lvl > 0 ? (0.016 + lvl * 0.012) : 0, t, 0.06);
+      this.drWhine?.frequency.setTargetAtTime(320 + lvl * 145 + Math.sin(t * 22) * 10, t, 0.05);
     } else {
       this.engGain.gain.setTargetAtTime(0, t, 0.12);
       this.drGain.gain.setTargetAtTime(0, t, 0.05);
+      this.drWhineGain?.gain.setTargetAtTime(0, t, 0.05);
     }
     // roulette ticks (stop after 3 s as a safety net)
     if (this._rouletteActive && live) {
@@ -300,11 +332,15 @@ export class AudioEngine {
   }
   whoosh(dur = 0.6, pitch = 1) {
     const t = this.ctx.currentTime;
-    const n = this._noise(t, dur, 0.28, 'bandpass', 400 * pitch, 1.2);
-    n.f.frequency.exponentialRampToValueAtTime(3200 * pitch, t + dur * 0.5);
-    n.f.frequency.exponentialRampToValueAtTime(900, t + dur);
-    const o = this._osc('sawtooth', 120 * pitch, t, dur, 0.06);
-    o.o.frequency.exponentialRampToValueAtTime(420 * pitch, t + dur * 0.8);
+    // Punchy layered turbo whoosh: resonant jet sweep + sub-bass kick + air rush!
+    const n = this._noise(t, dur, 0.34, 'bandpass', 380 * pitch, 1.5);
+    n.f.frequency.exponentialRampToValueAtTime(3800 * pitch, t + dur * 0.42);
+    n.f.frequency.exponentialRampToValueAtTime(860, t + dur);
+    this._noise(t, dur * 0.65, 0.11, 'highpass', 4200, 0.8);
+    const o = this._osc('sawtooth', 135 * pitch, t, dur * 0.9, 0.085);
+    o.o.frequency.exponentialRampToValueAtTime(520 * pitch, t + dur * 0.72);
+    const sub = this._osc('sine', 150, t, 0.22, 0.28);
+    sub.o.frequency.exponentialRampToValueAtTime(42, t + 0.2);
   }
   hitSound(kind, vol = 1) {
     const t = this.ctx.currentTime;
@@ -454,7 +490,37 @@ export class AudioEngine {
     const barIdx = Math.floor(step / 16) % song.bars.length;
     const s = step % 16;
     const bar = song.bars[barIdx];
-    if (song.style === 'race') {
+    if (song.style === 'night') {
+      // Driving cyber-synthwave arpeggio + punchy neon pulse bass
+      if (s % 4 === 0) this._kick(t, 0.62);
+      if (s === 4 || s === 12) this._snare(t, 0.32);
+      if (bar.fill && s >= 12) this._snare(t, 0.15 + (s - 12) * 0.05);
+      if (s % 2 === 1) this._hat(t, 0.05, s === 7 || s === 15);
+      this._mOsc('sawtooth', bar.root + song.bassPattern[s % 8], t, sd * 0.85, 0.15, 1150);
+      const ch = bar.chord;
+      this._mOsc('sawtooth', [ch[0], ch[1], ch[2], ch[1]][s % 4] + 12, t, sd * 0.75, 0.032, 3400);
+      for (const [st, m, len] of bar.mel) {
+        if (st === s) {
+          this._mOsc('square', m, t, sd * len * 0.92, 0.052, 4600);
+          this._mOsc('sawtooth', m - 12, t, sd * len * 0.85, 0.025, 2200);
+        }
+      }
+    } else if (song.style === 'sunset') {
+      // Warm golden-hour funk / synthwave chord groove
+      if (s === 0 || s === 6 || s === 8 || s === 14) this._kick(t, 0.52);
+      if (s === 4 || s === 12) this._snare(t, 0.24);
+      if (s % 2 === 1) this._hat(t, 0.04, s % 4 === 3);
+      if (s === 0 || s === 6 || s === 12) {
+        for (const m of bar.chord) this._mOsc('triangle', m, t, sd * 4.5, 0.026, 1900);
+      }
+      if (s % 2 === 0) this._mOsc('triangle', bar.root + song.bassPattern[s / 2], t, sd * 1.4, 0.18, 850);
+      for (const [st, m, len] of bar.mel) {
+        if (st === s) {
+          this._mOsc('sawtooth', m, t, sd * len * 0.92, 0.046, 2800);
+          this._mOsc('sine', m + 12, t, sd * len * 0.8, 0.02);
+        }
+      }
+    } else if (song.style === 'race') {
       // drums
       if (s % 4 === 0) this._kick(t, 0.55);
       if (bar.fill && s === 14) this._kick(t, 0.4);

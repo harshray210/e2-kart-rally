@@ -5,6 +5,7 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { CHARACTERS } from './config.js';
+import { getMetallicFlakeNormalTexture, getTirePBRMaps, getStrawNormalTexture, getKartContactShadowTexture } from './hdr-env.js';
 
 const PI = Math.PI;
 const TAU = PI * 2;
@@ -63,7 +64,7 @@ function envMap() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Shared materials (cached by key / colour)
+// Shared materials (unified scene HDRI IBL — zero hardcoded daytime envMap overrides!)
 // ---------------------------------------------------------------------------------------------
 const _mats = new Map();
 function cached(key, make) {
@@ -73,32 +74,38 @@ function cached(key, make) {
 }
 function stdMat(color, rough = 0.55, metal = 0, extra = null, tag = '') {
   return cached(`std:${color}:${rough}:${metal}:${tag}`, () => new THREE.MeshStandardMaterial({
-    color, roughness: rough, metalness: metal, envMap: envMap(), envMapIntensity: 0.8, ...(extra || {}),
+    color, roughness: rough, metalness: metal, envMapIntensity: 0.95, ...(extra || {}),
   }));
 }
 function glossMat(color, tag = '') {
   return cached(`gloss:${color}:${tag}`, () => new THREE.MeshPhysicalMaterial({
-    color, roughness: 0.3, metalness: 0.05, clearcoat: 1, clearcoatRoughness: 0.08, envMap: envMap(), envMapIntensity: 0.6,
+    color, roughness: 0.18, metalness: 0.10,
+    clearcoat: 1.0, clearcoatRoughness: 0.05,
+    normalMap: getMetallicFlakeNormalTexture(), normalScale: new THREE.Vector2(0.09, 0.09),
+    envMapIntensity: 0.90,
   }));
 }
 function basicMat(color) { return cached(`basic:${color}`, () => new THREE.MeshBasicMaterial({ color })); }
 
 const MAT = {
-  get chassis() { return stdMat(0x2b2f38, 0.5, 0.2); },
-  get rubber() { return stdMat(0x1c1d21, 0.8, 0); },
-  get seat() { return stdMat(0x23202a, 0.45, 0.0, { envMapIntensity: 0.5 }, 'seat'); },
-  get chrome() { return stdMat(0xf2f4f8, 0.12, 1.0, { envMapIntensity: 1.25 }, 'chrome'); },
-  get gunmetal() { return stdMat(0x5b626e, 0.32, 0.85, { envMapIntensity: 1.0 }, 'gun'); },
-  get gold() { return stdMat(0xffc630, 0.22, 1.0, { envMapIntensity: 1.3 }, 'gold'); },
-  get white() { return stdMat(0xffffff, 0.45, 0); },
-  get eyeWhite() { return stdMat(0xffffff, 0.2, 0, null, 'eye'); },
-  get pupil() { return stdMat(0x0d0d12, 0.15, 0, null, 'pupil'); },
+  get chassis() { return stdMat(0x282c36, 0.44, 0.38, { envMapIntensity: 1.05 }, 'chassis'); },
+  get rubber() {
+    const pbr = getTirePBRMaps();
+    return stdMat(0x1f2024, 0.88, 0.0, { normalMap: pbr.normalMap, normalScale: new THREE.Vector2(0.85, 0.85), roughnessMap: pbr.roughnessMap, envMapIntensity: 0.65 }, 'rubber');
+  },
+  get seat() { return stdMat(0x24202c, 0.48, 0.0, { envMapIntensity: 0.65 }, 'seat'); },
+  get chrome() { return stdMat(0xf5f7fc, 0.08, 1.0, { envMapIntensity: 2.0 }, 'chrome'); },
+  get gunmetal() { return stdMat(0x5b6472, 0.28, 0.92, { envMapIntensity: 1.25 }, 'gun'); },
+  get gold() { return stdMat(0xffc938, 0.18, 1.0, { envMapIntensity: 1.5 }, 'gold'); },
+  get white() { return stdMat(0xf8f9fc, 0.42, 0, { envMapIntensity: 0.85 }, 'white'); },
+  get eyeWhite() { return stdMat(0xffffff, 0.16, 0, { envMapIntensity: 1.1 }, 'eye'); },
+  get pupil() { return stdMat(0x0b0c12, 0.10, 0, { envMapIntensity: 1.15 }, 'pupil'); },
   get shine() { return basicMat(0xffffff); },
-  get mouth() { return stdMat(0x7a1f2b, 0.5, 0); },
-  get blush() { return stdMat(0xff8a9a, 0.7, 0, { transparent: true, opacity: 0.55, depthWrite: false }, 'blush'); },
-  get lens() { return stdMat(0xfffbe6, 0.1, 0, { emissive: 0xfff2b0, emissiveIntensity: 0.9 }, 'lens'); },
-  get ivory() { return stdMat(0xfff3d6, 0.45, 0); },
-  get cream() { return stdMat(0xfff1dc, 0.6, 0); },
+  get mouth() { return stdMat(0x7a1f2b, 0.45, 0); },
+  get blush() { return stdMat(0xff8a9a, 0.72, 0, { transparent: true, opacity: 0.55, depthWrite: false }, 'blush'); },
+  get lens() { return stdMat(0xfffbe6, 0.04, 0.05, { emissive: 0xfff0aa, emissiveIntensity: 1.55, envMapIntensity: 1.8 }, 'lens'); },
+  get ivory() { return stdMat(0xfff3d6, 0.42, 0); },
+  get cream() { return stdMat(0xfff1dc, 0.58, 0); },
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -294,7 +301,7 @@ function novaEyeTex() {
 
 function decalMat(tex) {
   return cached(`decal:${tex.uuid}`, () => new THREE.MeshStandardMaterial({
-    map: tex, alphaTest: 0.5, roughness: 0.3, metalness: 0, envMap: envMap(), envMapIntensity: 0.6,
+    map: tex, alphaTest: 0.5, roughness: 0.28, metalness: 0.0, envMapIntensity: 0.85,
     polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
   }));
 }
@@ -378,13 +385,13 @@ function instantiate(parts, slots, cast = true) {
     const mat = typeof p.material === 'string' ? slots[p.material] : p.material;
     const mesh = new THREE.Mesh(p.geometry, mat);
     mesh.castShadow = cast;
-    mesh.receiveShadow = false;
+    mesh.receiveShadow = true; // realistic self-shadowing from driver, spoiler & gantry!
     g.add(mesh);
   }
   return g;
 }
 
-const sphere = (r = 1, w = 24, h = 16, ...rest) => new THREE.SphereGeometry(r, w, h, ...rest);
+const sphere = (r = 1, w = 32, h = 24, ...rest) => new THREE.SphereGeometry(r, w, h, ...rest);
 
 // ---------------------------------------------------------------------------------------------
 // Character styles
@@ -452,7 +459,8 @@ function tireGeometry(R, W) {
 function tireMat() {
   return cached('tire', () => {
     const t = tireTexture();
-    return new THREE.MeshStandardMaterial({ color: 0x3a3a3e, map: t, bumpMap: t, bumpScale: 3, roughness: 0.88, metalness: 0, envMap: envMap(), envMapIntensity: 0.4 });
+    const pbr = getTirePBRMaps();
+    return new THREE.MeshStandardMaterial({ color: 0x585c66, map: t, normalMap: pbr.normalMap, normalScale: new THREE.Vector2(1.45, 1.45), roughnessMap: pbr.roughnessMap, roughness: 0.90, metalness: 0.0, envMapIntensity: 0.78 });
   });
 }
 
@@ -468,6 +476,8 @@ function wheelTemplate(R, W, rimColor, spokeColor) {
   b.add(new THREE.CylinderGeometry(ri * 1.01, ri * 1.01, W * 0.86, 28, 1, false), glossMat(rimColor, 'rim'), M([0, 0, 0], [0, 0, PI / 2]));
   // dark recess ring on outer face
   b.add(new THREE.TorusGeometry(ri * 0.82, ri * 0.1, 8, 28), MAT.chassis, M([W * 0.43, 0, 0], [0, PI / 2, 0]));
+  // Drilled steel brake disc rotor tucked behind the 5-spoke star
+  b.add(new THREE.CylinderGeometry(ri * 0.72, ri * 0.72, 0.04, 24), MAT.gunmetal, M([W * 0.28, 0, 0], [0, 0, PI / 2]));
   // 5-spoke star
   const pts = [];
   for (let i = 0; i < 10; i++) { const a = (i / 10) * TAU + PI / 2; const r = i % 2 ? ri * 0.36 : ri * 0.86; pts.push([Math.cos(a) * r, Math.sin(a) * r]); }
@@ -526,13 +536,18 @@ function buildChassis(ch) {
     const path = new THREE.CatmullRomCurve3([V3(x, 0.842, 0.2), V3(x, 0.84, 0.45), V3(x, 0.8, 0.66), V3(x, 0.74, 0.86), V3(x, 0.675, 1.02), V3(x, 0.57, 1.18)]);
     b.add(new THREE.TubeGeometry(path, 24, 0.035, 6, false), 'accent', M([0, 0, 0], [0, 0, 0], [1.6, 0.35, 1]));
   }
-  // Front bumper (accent), with rubber end caps
-  b.add(new THREE.CapsuleGeometry(0.075, 0.9, 6, 14), 'accent', M([0, 0.3, 1.26], [0, 0, PI / 2]));
-  for (const x of [-0.46, 0.46]) b.add(new THREE.CylinderGeometry(0.035, 0.035, 0.2, 8), MAT.chassis, M([x * 0.7, 0.3, 1.17], [PI / 2, 0, 0]));
-  // Headlights (chunky Pixar chrome projector pods)
+  // Front bumper (accent), with dark rubber end caps
+  b.add(new THREE.CapsuleGeometry(0.075, 0.88, 6, 14), 'accent', M([0, 0.3, 1.26], [0, 0, PI / 2]));
+  for (const x of [-0.46, 0.46]) {
+    b.add(new THREE.CylinderGeometry(0.035, 0.035, 0.2, 8), MAT.chassis, M([x * 0.7, 0.3, 1.17], [PI / 2, 0, 0]));
+    b.add(new THREE.CylinderGeometry(0.082, 0.082, 0.07, 12), MAT.chassis, M([x, 0.3, 1.26], [0, 0, PI / 2]));
+  }
+  // Headlights (chunky Pixar chrome projector pods + inner reflector filament dot!)
+  const bulbCoreMat = cached('headlightCore', () => new THREE.MeshBasicMaterial({ color: 0xfffff2 }));
   for (const x of [-0.26, 0.26]) {
     b.add(new THREE.TorusGeometry(0.082, 0.024, 10, 22), MAT.chrome, M([x, 0.51, 1.24], [0.32, 0, 0]));
     b.add(sphere(0.076, 16, 12), MAT.lens, M([x, 0.51, 1.23], [0.32, 0, 0], [1, 1, 0.58]));
+    b.add(sphere(0.028, 10, 8), bulbCoreMat, M([x, 0.515, 1.27], [0.32, 0, 0], [1, 1, 0.45]));
   }
   // Wing mirrors flanking the dashboard cowl
   for (const sx of [-1, 1]) {
@@ -595,11 +610,23 @@ function buildChassis(ch) {
       b.add(new THREE.CylinderGeometry(0.03, 0.03, 0.34, 8), MAT.chassis, M([sx * 0.26, 0.86, -1.02], [-0.25, 0, 0]));
     }
   }
-  // Rear fenders over the rear wheels (paint) + accent trim
+  // Solid beveled thick rear fenders over the rear wheels (paint) + accent trim
   for (const sx of [-1, 1]) {
     const fr = K.rearR + 0.07;
-    b.add(new THREE.CylinderGeometry(fr, fr, K.rearW + 0.08, 24, 1, true, 0.25, 2.35), 'paint', M([sx * K.rearX, K.rearR, K.rearZ], [0, 0, PI / 2]));
-    b.add(new THREE.TorusGeometry(fr, 0.022, 6, 24, 2.35), 'accent', M([sx * (K.rearX + sx * (K.rearW / 2 + 0.04)), K.rearR, K.rearZ], [0, -PI / 2, 0.25, 'YXZ']));
+    const fShape = new THREE.Shape();
+    fShape.absarc(0, 0, fr + 0.035, 0.32, 2.52, false);
+    fShape.absarc(0, 0, fr - 0.015, 2.52, 0.32, true);
+    fShape.closePath();
+    const fGeo = new THREE.ExtrudeGeometry(fShape, {
+      depth: K.rearW + 0.06, bevelEnabled: true, bevelThickness: 0.014, bevelSize: 0.012, bevelSegments: 2, curveSegments: 22,
+    });
+    fGeo.translate(0, 0, -(K.rearW + 0.06) / 2);
+    fGeo.rotateY(PI / 2);
+    b.add(fGeo, 'paint', M([sx * K.rearX, K.rearR, K.rearZ]));
+    b.add(new THREE.TorusGeometry(fr + 0.025, 0.022, 6, 22, 2.2), 'accent', M([sx * (K.rearX + sx * (K.rearW / 2 + 0.035)), K.rearR, K.rearZ], [0, -PI / 2, 0.32, 'YXZ']));
+    // Angled rear fender mounting struts bolted cleanly into chassis tub
+    b.add(new THREE.CylinderGeometry(0.026, 0.032, 0.38, 8), MAT.chassis, M([sx * (K.rearX - 0.16), K.rearR + 0.14, K.rearZ - 0.12], [0.22, 0, sx * 0.72]));
+    b.add(new THREE.CylinderGeometry(0.026, 0.032, 0.38, 8), MAT.chassis, M([sx * (K.rearX - 0.16), K.rearR + 0.14, K.rearZ + 0.14], [-0.22, 0, sx * 0.72]));
   }
   // Rear bumper
   b.add(new THREE.CapsuleGeometry(0.065, 0.62, 4, 12), MAT.chassis, M([0, 0.3, -1.13], [0, 0, PI / 2]));
@@ -670,7 +697,7 @@ function buildTorso(ch, st) {
   }
   // turtle shell on back
   if (ch.hat === 'shell') {
-    const shellMat = cached(`shellback:${ch.color}`, () => new THREE.MeshPhysicalMaterial({ color: ch.color, map: hexTexture(), roughness: 0.35, clearcoat: 1, clearcoatRoughness: 0.1, envMap: envMap(), envMapIntensity: 0.9 }));
+    const shellMat = cached(`shellback:${ch.color}`, () => new THREE.MeshPhysicalMaterial({ color: ch.color, map: hexTexture(), roughness: 0.24, metalness: 0.15, clearcoat: 1, clearcoatRoughness: 0.05, envMapIntensity: 1.25 }));
     b.add(sphere(0.33, 28, 14, 0, TAU, 0, PI / 2), shellMat, M([0, 0.32, -0.16], [-PI / 2, 0, 0], [1.02, 0.62, 1.12]));
     b.add(new THREE.TorusGeometry(0.335, 0.05, 10, 32), stdMat(ch.accent, 0.5), M([0, 0.32, -0.16], [0, 0, 0], [1.02, 1.12, 1]));
   }
@@ -736,8 +763,8 @@ function buildHead(ch, st) {
     const eyeGlowMat = cached('nova:eye', () => {
       const tex = novaEyeTex();
       return new THREE.MeshStandardMaterial({
-        color: 0xffffff, map: tex, emissive: 0xff4fd8, emissiveMap: tex, emissiveIntensity: 1.55,
-        roughness: 0.08, transparent: true, alphaTest: 0.15,
+        color: 0xffffff, map: tex, emissive: 0xff4fd8, emissiveMap: tex, emissiveIntensity: 2.35,
+        roughness: 0.06, transparent: true, depthWrite: false,
       });
     });
     const pinkMouth = cached('nova:mouth', () => new THREE.MeshStandardMaterial({
@@ -746,32 +773,75 @@ function buildHead(ch, st) {
     b.push(M([0, 0.29, 0]));
     b.add(sphere(R, 36, 28), shadowFace);
     b.add(new THREE.CylinderGeometry(0.095, 0.115, 0.14, 12), shadowFace, M([0, -0.27, 0]));
-    // HUGE glowing purple-pink oval eyes
+    // HUGE glowing purple-pink oval eyes (curved spherical patches hugging head surface!)
     for (const sx of [-1, 1]) {
       const d = dirYP(sx * 0.36, 0.06);
-      b.add(new THREE.PlaneGeometry(0.175, 0.225), eyeGlowMat, MQ(d.clone().multiplyScalar(R * 1.015), faceDir(d, sx * -0.06)));
+      // Three.js SphereGeometry phi=0 points along -X, so +PI/2 rotates eyes onto +Z (FRONT of face!)
+      const eyPatch = new THREE.SphereGeometry(R * 1.012, 14, 12, -0.22, 0.44, PI / 2 - 0.30, 0.60);
+      eyPatch.rotateY(PI / 2);
+      b.add(eyPatch, eyeGlowMat, MQ(V3(0, 0, 0), faceDir(d, sx * -0.06)));
     }
     // Tiny cute pink mouth (NO nose, NO blush, NO ears, NO hair!)
     const md = dirYP(0, -0.34);
     b.add(new THREE.TorusGeometry(0.042, 0.011, 8, 16, PI), pinkMouth, MQ(md.clone().multiplyScalar(R * 0.99), faceDir(md, PI), [1, 0.72, 1]));
 
-    // Purple pointed wizard hat with pink starry band + 3D golden 5-point star charm (deep snug fit, zero seam!)
-    const wizM = glossMat(0x7b1fa2, 'wizardhat');
-    const wizBand = stdMat(0xff80ab, 0.45, 0.05, { emissive: 0x601040, emissiveIntensity: 0.25 }, 'wizband');
-    const goldCharm = stdMat(0xffd54f, 0.18, 0.85, { emissive: 0xffaa00, emissiveIntensity: 0.75 }, 'starcharm');
-    b.add(new THREE.CylinderGeometry(0.46, 0.48, 0.036, 36), wizM, M([0, 0.16, -0.01], [-0.1, 0, 0.04]));
-    b.add(new THREE.TorusGeometry(0.465, 0.02, 8, 36), wizBand, M([0, 0.16, -0.01], [PI / 2 - 0.1, 0.04, 0]));
-    // Snug inner cap covering crown completely so head never peeks out from behind
-    b.add(sphere(R * 1.03, 28, 16, 0, TAU, 0, PI * 0.5), wizM, M([0, 0.05, -0.01], [-0.1, 0, 0.04], [1, 0.9, 1]));
-    b.add(new THREE.TorusGeometry(0.305, 0.038, 10, 32), wizBand, M([0, 0.195, -0.01], [PI / 2 - 0.1, 0.04, 0]));
-    // Sculpted slightly curved wizard cone seated seamlessly into brim & bent tip
-    b.add(new THREE.ConeGeometry(0.30, 0.50, 28), wizM, M([0.02, 0.40, -0.03], [-0.10, 0, 0.10]));
-    b.add(sphere(0.142, 18, 12), wizM, M([0.055, 0.58, -0.05]));
-    b.add(new THREE.ConeGeometry(0.142, 0.34, 22), wizM, M([0.135, 0.67, -0.075], [-0.18, 0, -0.55]));
-    // Little gold star emblem on hat front + 3D star charm at bent tip
-    const starShapeG = new THREE.ExtrudeGeometry(starShape(0.068, 0.03, 0.008), { depth: 0.022, bevelEnabled: true, bevelThickness: 0.008, bevelSize: 0.006, bevelSegments: 2 });
+    // Purple velvet felt pointed wizard hat (single smooth tapered curved tube — ZERO Cone-Sphere-Cone kink!)
+    const wizM = cached('nova:feltHat', () => new THREE.MeshPhysicalMaterial({
+      color: 0x6a1b9a, roughness: 0.86, metalness: 0.0,
+      sheen: 1.0, sheenColor: new THREE.Color(0xd06bff), sheenRoughness: 0.50,
+      envMapIntensity: 0.55,
+    }));
+    const wizBand = stdMat(0xff80ab, 0.52, 0.05, { emissive: 0x601040, emissiveIntensity: 0.25 }, 'wizband');
+    const goldCharm = stdMat(0xffd54f, 0.16, 0.92, { emissive: 0xffb300, emissiveIntensity: 1.45 }, 'starcharm');
+    b.add(new THREE.CylinderGeometry(0.46, 0.48, 0.036, 36), wizM, M([0, 0.185, -0.01], [-0.1, 0, 0.04]));
+    b.add(new THREE.TorusGeometry(0.465, 0.02, 8, 36), wizBand, M([0, 0.185, -0.01], [PI / 2 - 0.1, 0.04, 0]));
+    b.add(sphere(R * 1.03, 28, 16, 0, TAU, 0, PI * 0.5), wizM, M([0, 0.075, -0.01], [-0.1, 0, 0.04], [1, 0.9, 1]));
+    b.add(new THREE.TorusGeometry(0.305, 0.038, 10, 32), wizBand, M([0, 0.215, -0.01], [PI / 2 - 0.1, 0.04, 0]));
+    {
+      const curve = new THREE.CatmullRomCurve3([
+        V3(0.0, 0.17, -0.01),
+        V3(0.015, 0.36, -0.03),
+        V3(0.055, 0.54, -0.055),
+        V3(0.145, 0.68, -0.075),
+        V3(0.245, 0.72, -0.055),
+      ]);
+      const segs = 24, radSegs = 22;
+      const frames = curve.computeFrenetFrames(segs, false);
+      const pos = new Float32Array((segs + 1) * (radSegs + 1) * 3);
+      const uvs = new Float32Array((segs + 1) * (radSegs + 1) * 2);
+      const idx = [];
+      for (let i = 0; i <= segs; i++) {
+        const u = i / segs;
+        const pt = curve.getPointAt(u);
+        const rad = 0.30 * Math.pow(1 - u, 1.08) + 0.008;
+        const Nv = frames.normals[i], Bv = frames.binormals[i];
+        for (let j = 0; j <= radSegs; j++) {
+          const ang = (j / radSegs) * TAU;
+          const ca = Math.cos(ang), sa = Math.sin(ang);
+          const k = i * (radSegs + 1) + j;
+          pos[k * 3] = pt.x + (Nv.x * ca + Bv.x * sa) * rad;
+          pos[k * 3 + 1] = pt.y + (Nv.y * ca + Bv.y * sa) * rad;
+          pos[k * 3 + 2] = pt.z + (Nv.z * ca + Bv.z * sa) * rad;
+          uvs[k * 2] = j / radSegs; uvs[k * 2 + 1] = u;
+        }
+      }
+      for (let i = 0; i < segs; i++) {
+        for (let j = 0; j < radSegs; j++) {
+          const A = i * (radSegs + 1) + j, B = A + 1, C = A + radSegs + 1, D = C + 1;
+          idx.push(A, B, C, B, D, C);
+        }
+      }
+      const hatGeo = new THREE.BufferGeometry();
+      hatGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      hatGeo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+      hatGeo.setIndex(idx);
+      hatGeo.computeVertexNormals();
+      b.add(hatGeo, wizM);
+    }
+    // Little gold star emblem facing forward + bright 3D star charm facing front at bent tip
+    const starShapeG = new THREE.ExtrudeGeometry(starShape(0.072, 0.032, 0.008), { depth: 0.022, bevelEnabled: true, bevelThickness: 0.008, bevelSize: 0.006, bevelSegments: 2 });
     starShapeG.translate(0, 0, -0.011);
-    b.add(starShapeG, goldCharm, M([0.23, 0.74, -0.10], [0, 0.2, -0.2]));
+    b.add(starShapeG, goldCharm, M([0.23, 0.74, -0.04], [0, 0, -0.2]));
     const frontStar = new THREE.ExtrudeGeometry(starShape(0.055, 0.024, 0.006), { depth: 0.018, bevelEnabled: true, bevelThickness: 0.006, bevelSize: 0.005, bevelSegments: 2 });
     frontStar.translate(0, 0, -0.009);
     b.add(frontStar, goldCharm, M([0.0, 0.34, 0.245], [-0.2, 0, 0]));
@@ -779,7 +849,7 @@ function buildHead(ch, st) {
     return b.build();
   }
 
-  const skin = stdMat(ch.skin, 0.52, 0, { envMapIntensity: 0.42, emissive: hexShift(ch.skin, 0.48, 1.1), emissiveIntensity: 0.20 }, 'skin');
+  const skin = stdMat(ch.skin, 0.56, 0, { envMapIntensity: 0.35, emissive: hexShift(ch.skin, 0.42, 1.0), emissiveIntensity: 0.03 }, 'skin');
   b.push(M([0, 0.28, 0]));
   b.add(sphere(R, 36, 26), skin);
   // neck
@@ -844,20 +914,27 @@ function buildHead(ch, st) {
     }
   }
 
-  // sunglasses (Harsh — glossy black aviator frames with sky/gold lens reflection!)
+  // sunglasses (Harsh — distinct dual teardrop aviators w/ crisp metallic silver rims & confident brows!)
   if (st.sunglasses) {
     const lensM = cached('harsh:aviator', () => new THREE.MeshPhysicalMaterial({
-      color: 0x090a10, roughness: 0.08, metalness: 0.55, clearcoat: 1.0, clearcoatRoughness: 0.04,
-      envMap: envMap(), envMapIntensity: 1.4,
+      color: 0x0b1524, roughness: 0.04, metalness: 0.94, clearcoat: 1.0, clearcoatRoughness: 0.02,
+      envMapIntensity: 2.1,
     }));
-    const frameM = MAT.chassis;
+    const rimM = cached('harsh:aviatorRim', () => new THREE.MeshStandardMaterial({
+      color: 0xe6edf5, roughness: 0.18, metalness: 0.95, envMapIntensity: 1.8,
+    }));
+    const browM = stdMat(0x2d1b12, 0.78, 0.0, {}, 'harshBrow');
     for (const sx of [-1, 1]) {
-      const d = dirYP(sx * 0.32, 0.12);
-      b.add(sphere(1, 18, 14), lensM, MQ(d.clone().multiplyScalar(R * 1.015), faceDir(d), [0.115, 0.082, 0.032]));
-      b.add(new THREE.TorusGeometry(0.095, 0.012, 8, 22), frameM, MQ(d.clone().multiplyScalar(R * 1.01), faceDir(d), [1.18, 0.86, 1]));
+      const d = dirYP(sx * 0.34, 0.10);
+      b.add(sphere(1, 20, 14), lensM, MQ(d.clone().multiplyScalar(R * 1.018), faceDir(d), [0.118, 0.088, 0.032]));
+      b.add(new THREE.TorusGeometry(0.098, 0.011, 8, 24), rimM, MQ(d.clone().multiplyScalar(R * 1.014), faceDir(d), [1.22, 0.92, 1]));
+      const bd = dirYP(sx * 0.33, 0.25);
+      b.add(new THREE.BoxGeometry(0.145, 0.026, 0.025), browM, MQ(bd.clone().multiplyScalar(R * 1.012), faceDir(bd, sx * -0.10)));
+      // Temple arms connecting frames back over ears
+      b.add(new THREE.BoxGeometry(0.016, 0.02, 0.26), rimM, M([sx * R * 0.96, 0.04, 0.06], [0, sx * 0.18, 0]));
     }
-    const d0 = dirYP(0, 0.15);
-    b.add(sphere(1, 10, 8), frameM, MQ(d0.clone().multiplyScalar(R * 1.015), faceDir(d0), [0.095, 0.02, 0.02]));
+    const d0 = dirYP(0, 0.14);
+    b.add(sphere(1, 10, 8), rimM, MQ(d0.clone().multiplyScalar(R * 1.018), faceDir(d0), [0.068, 0.014, 0.016]));
   }
 
   // hair
@@ -905,13 +982,20 @@ function buildHead(ch, st) {
     b.add(sphere(0.035, 10, 8), 'paint', M([0, R * 0.99, -0.03]));
   } else if (hat === 'straw') {
     const stex = strawTexture();
+    const snorm = getStrawNormalTexture();
     const strawM = cached('strawhat:tex', () => new THREE.MeshStandardMaterial({
-      color: 0xffffff, map: stex, bumpMap: stex, bumpScale: 0.015, roughness: 0.82, metalness: 0.0, envMap: envMap(), envMapIntensity: 0.45,
+      color: 0xffefc4, map: stex, normalMap: snorm, normalScale: new THREE.Vector2(1.35, 1.35),
+      roughness: 0.82, metalness: 0.0, envMapIntensity: 0.45, side: THREE.DoubleSide,
     }));
-    b.add(new THREE.CylinderGeometry(0.49, 0.50, 0.03, 40), strawM, M([0, 0.16, -0.01], [-0.08, 0, 0]));
-    b.add(new THREE.TorusGeometry(0.495, 0.016, 8, 40), strawM, M([0, 0.16, -0.01], [PI / 2 - 0.08, 0, 0]));
-    b.add(sphere(R * 0.92, 32, 16, 0, TAU, 0, PI * 0.5), strawM, M([0, 0.16, -0.01], [-0.08, 0, 0], [1, 0.84, 1]));
-    b.add(new THREE.TorusGeometry(R * 0.9, 0.032, 10, 36), glossMat(0xe53935, 'hatband'), M([0, 0.18, -0.01], [PI / 2 - 0.08, 0, 0]));
+    // Sculpted softly drooping woven sun-hat brim (LatheGeometry replaces flat saucer!)
+    const brimPts = [
+      new THREE.Vector2(0.24, 0.02), new THREE.Vector2(0.32, 0.03),
+      new THREE.Vector2(0.41, 0.005), new THREE.Vector2(0.49, -0.045),
+      new THREE.Vector2(0.515, -0.068),
+    ];
+    b.add(new THREE.LatheGeometry(brimPts, 40), strawM, M([0, 0.16, -0.01], [-0.08, 0, 0]));
+    b.add(sphere(R * 0.92, 32, 16, 0, TAU, 0, PI * 0.5), strawM, M([0, 0.16, -0.01], [-0.08, 0, 0], [1, 0.88, 1]));
+    b.add(new THREE.TorusGeometry(R * 0.90, 0.038, 10, 36), stdMat(0xd32f2f, 0.88, 0.0, { envMapIntensity: 0.25 }, 'hatband'), M([0, 0.19, -0.01], [PI / 2 - 0.08, 0, 0]));
   } else if (hat === 'wizard') {
     const wizM = glossMat(0x7b1fa2, 'wizardhat');
     b.add(new THREE.CylinderGeometry(0.44, 0.46, 0.03, 36), wizM, M([0, 0.15, -0.01], [-0.1, 0, 0.06]));
@@ -957,7 +1041,7 @@ function buildHead(ch, st) {
       b.add(new THREE.ConeGeometry(0.075 - i * 0.006, 0.2, 10), spikeMat, MQ(d.clone().multiplyScalar(R * 0.95), qFromTo(Y_UP, d)));
     }
   } else if (hat === 'shell') {
-    const helm = cached(`helm:${ch.color}`, () => new THREE.MeshPhysicalMaterial({ color: ch.color, roughness: 0.3, clearcoat: 1, clearcoatRoughness: 0.08, envMap: envMap(), envMapIntensity: 0.9 }));
+    const helm = cached(`helm:${ch.color}`, () => new THREE.MeshPhysicalMaterial({ color: ch.color, roughness: 0.20, metalness: 0.2, clearcoat: 1, clearcoatRoughness: 0.04, envMapIntensity: 1.35 }));
     b.add(sphere(R * 1.09, 32, 16, 0, TAU, 0, PI * 0.46), helm, M([0, 0.03, -0.02], [-0.18, 0, 0]));
     b.add(new THREE.TorusGeometry(R * 1.07, 0.03, 8, 32), stdMat(ch.accent, 0.5), M([0, 0.07, -0.01], [PI / 2 - 0.18, 0, 0]));
     // goggles on helmet
@@ -1019,14 +1103,19 @@ export function createKartModel(character) {
   const tpl = kartTemplate(ch);
   const st = tpl.st;
 
-  // per-kart materials (so star mode emissive does not leak to other karts)
+  // per-kart automotive PBR clearcoat materials reflecting the LIVE theme HDRI environment!
+  const flakeNorm = getMetallicFlakeNormalTexture();
   const paint = new THREE.MeshPhysicalMaterial({
-    color: ch.color, roughness: 0.32, metalness: 0.12, clearcoat: 1, clearcoatRoughness: 0.06,
-    envMap: envMap(), envMapIntensity: 0.55, emissive: 0x000000, side: THREE.DoubleSide,
+    color: ch.color, roughness: 0.19, metalness: 0.30,
+    clearcoat: 1.0, clearcoatRoughness: 0.035,
+    normalMap: flakeNorm, normalScale: new THREE.Vector2(0.11, 0.11),
+    envMapIntensity: 1.38, emissive: 0x000000, side: THREE.DoubleSide,
   });
   const accent = new THREE.MeshPhysicalMaterial({
-    color: ch.accent, roughness: 0.35, metalness: 0.1, clearcoat: 0.8, clearcoatRoughness: 0.1,
-    envMap: envMap(), envMapIntensity: 0.55, emissive: 0x000000,
+    color: ch.accent, roughness: 0.28, metalness: 0.45,
+    clearcoat: 0.72, clearcoatRoughness: 0.12,
+    normalMap: flakeNorm, normalScale: new THREE.Vector2(0.06, 0.06),
+    envMapIntensity: 1.35, emissive: 0x000000,
   });
   const slots = { paint, accent };
   const ownMats = [paint, accent];
@@ -1145,23 +1234,25 @@ export function createKartModel(character) {
   beamGroup.visible = false;
   const poolTex = cachedTex('headlightPool', (g, w, h) => {
     g.clearRect(0, 0, w, h);
-    // Elliptical gradient fully feathered to 0 alpha before ALL 4 canvas edges (zero hard box!)
-    g.save();
-    g.translate(w * 0.5, h * 0.5);
-    g.scale(0.48, 0.92);
-    const grd = g.createRadialGradient(0, h * 0.16, 4, 0, 0, h * 0.48);
-    grd.addColorStop(0.0, 'rgba(255, 246, 200, 0.52)');
-    grd.addColorStop(0.42, 'rgba(255, 238, 175, 0.20)');
-    grd.addColorStop(0.85, 'rgba(255, 232, 160, 0.03)');
-    grd.addColorStop(1.0, 'rgba(255, 232, 160, 0.0)');
-    g.fillStyle = grd;
-    g.beginPath();
-    g.arc(0, 0, h * 0.5, 0, PI * 2);
-    g.fill();
-    g.restore();
+    // Dual twin-lobe projector headlight beams matching kart lamp spacing (-0.26 / +0.26)
+    for (const lx of [w * 0.34, w * 0.66]) {
+      g.save();
+      g.translate(lx, h * 0.50);
+      g.scale(0.32, 0.94);
+      const grd = g.createRadialGradient(0, h * 0.18, 4, 0, 0, h * 0.48);
+      grd.addColorStop(0.0, 'rgba(255, 246, 205, 0.68)');
+      grd.addColorStop(0.42, 'rgba(255, 238, 175, 0.28)');
+      grd.addColorStop(0.84, 'rgba(255, 232, 160, 0.04)');
+      grd.addColorStop(1.0, 'rgba(255, 232, 160, 0.0)');
+      g.fillStyle = grd;
+      g.beginPath();
+      g.arc(0, 0, h * 0.5, 0, PI * 2);
+      g.fill();
+      g.restore();
+    }
   }, 256, 256);
   const beamGeo = cachedGeo('headlightPoolGeo', () => {
-    const g = new THREE.PlaneGeometry(2.6, 5.2);
+    const g = new THREE.PlaneGeometry(3.1, 6.8);
     g.rotateX(-PI / 2);
     return g;
   });
@@ -1170,7 +1261,7 @@ export function createKartModel(character) {
     depthWrite: false, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3,
   }));
   const poolMesh = new THREE.Mesh(beamGeo, beamMat);
-  poolMesh.position.set(0, 0.08, 3.65);
+  poolMesh.position.set(0, 0.08, 4.35);
   beamGroup.add(poolMesh);
   // Subtle soft glow orbs right on the two projector lenses
   const orbGeo = cachedGeo('headlightOrbGeo', () => new THREE.SphereGeometry(0.16, 10, 8));
@@ -1182,7 +1273,42 @@ export function createKartModel(character) {
     orb.position.set(bx, 0.51, 1.32);
     beamGroup.add(orb);
   }
+  // Subtle elongated anisotropic wet-asphalt reflection streak under karts on Starvard Night (zero UFO circle!)
+  const reflGeo = cachedGeo('kartWetReflGeo', () => {
+    const g = new THREE.PlaneGeometry(1.15, 5.2);
+    g.rotateX(-PI / 2);
+    return g;
+  });
+  const reflTex = cachedTex('kartWetReflTex', (g, w, h) => {
+    const gr = g.createRadialGradient(w * 0.5, h * 0.5, 4, w * 0.5, h * 0.5, h * 0.48);
+    gr.addColorStop(0.0, 'rgba(255,255,255,0.42)');
+    gr.addColorStop(0.55, 'rgba(255,255,255,0.14)');
+    gr.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+    g.fillStyle = gr; g.fillRect(0, 0, w, h);
+  }, 128, 128);
+  const reflMat = new THREE.MeshBasicMaterial({
+    map: reflTex, color: ch.color, transparent: true, opacity: 0.24,
+    blending: THREE.AdditiveBlending, depthWrite: false,
+    polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+  });
+  ownMats.push(reflMat);
+  const reflMesh = new THREE.Mesh(reflGeo, reflMat);
+  reflMesh.position.set(0, 0.036, -0.35);
+  beamGroup.add(reflMesh);
   body.add(beamGroup);
+
+  // Multi-lobe physically grounded contact shadow (4 dark tire-to-road AO patches + soft underbody skirt!)
+  const aoTex = getKartContactShadowTexture();
+  const aoGeo = cachedGeo('kartContactAOGeo', () => new THREE.PlaneGeometry(2.38, 3.05).rotateX(-PI / 2));
+  const aoMat = new THREE.MeshBasicMaterial({
+    map: aoTex, transparent: true, opacity: 0.95, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+  });
+  ownMats.push(aoMat);
+  const kartAO = new THREE.Mesh(aoGeo, aoMat);
+  kartAO.position.set(0, 0.028, 0.02);
+  kartAO.renderOrder = 2;
+  kartAO.castShadow = false;
+  root.add(kartAO);
 
   // ---- animation state
   const S = {
@@ -1259,6 +1385,12 @@ export function createKartModel(character) {
       const buzz = airborne ? 0.03 : (Math.sin(time * 23.0) * 0.5 + Math.sin(time * 37.0) * 0.5) * 0.006 * Math.min(1, sf * 1.5);
       S.bobV += ((buzz - S.bob) * 220 - S.bobV * 14) * dt; S.bob += S.bobV * dt;
       S.bob = clamp(S.bob, -0.12, 0.08);
+
+      // Subtle contact shadow spread & fade when kart leaves the asphalt during jumps
+      const airFade = airborne ? 0.52 : 0.96;
+      aoMat.opacity = damp(aoMat.opacity, airFade, 10, dt);
+      const aoScale = airborne ? 1.18 : 1.0;
+      kartAO.scale.set(aoScale, 1, aoScale);
 
       body.position.y = S.bob;
       body.rotation.set(S.pitch, 0, S.roll);
@@ -1338,7 +1470,7 @@ export function createKartModel(character) {
 
   root.traverse((o) => { if (o.isMesh) { o.castShadow = true; } });
   // decals + beam cones are thin/additive; no need to cast shadows
-  hoodDecal.castShadow = false; nameDecal.castShadow = false;
+  hoodDecal.castShadow = false; nameDecal.castShadow = false; kartAO.castShadow = false;
   beamGroup.traverse((o) => { o.castShadow = false; });
 
   return { root, anchors, animate, setShrunk, setHeadlights, dispose, character: ch, parts: { body, driver, head, wheels: wheels.map((w) => w.pivot) } };
@@ -1401,7 +1533,7 @@ function buildItemBox() {
     color: 0xffffff, map: tex, emissive: 0xffffff, emissiveMap: tex, emissiveIntensity: 0.22,
     transparent: true, opacity: 1, roughness: 0.08, metalness: 0.0, clearcoat: 1, clearcoatRoughness: 0.05,
     iridescence: 1, iridescenceIOR: 1.8, iridescenceThicknessRange: [200, 900],
-    envMap: envMap(), envMapIntensity: 1.3, side: THREE.DoubleSide, depthWrite: false,
+    envMapIntensity: 1.45, side: THREE.FrontSide, depthWrite: false,
   }));
   const coreMat = cached('itembox:core', () => new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false }));
   const glassGeo = cachedGeo('itembox:geo', () => new RoundedBoxGeometry(size, size, size, 4, 0.16));
@@ -1436,7 +1568,7 @@ function buildShellParts(color, spiky) {
   const b = new Builder();
   const R = 0.46;
   const dome = cached(`shell:${color}`, () => new THREE.MeshPhysicalMaterial({
-    color, map: hexTexture(), roughness: 0.25, clearcoat: 1, clearcoatRoughness: 0.05, envMap: envMap(), envMapIntensity: 1.0,
+    color, map: hexTexture(), roughness: 0.20, metalness: 0.18, clearcoat: 1, clearcoatRoughness: 0.04, envMapIntensity: 1.35,
   }));
   const base = 0.17;
   b.add(sphere(R, 36, 18, 0, TAU, 0, PI / 2), dome, M([0, base, 0], [0, 0, 0], [1, 0.78, 1]));
@@ -1506,7 +1638,7 @@ function buildShell(type) {
 
 function buildBananaParts() {
   const b = new Builder();
-  const peel = cached('banana:peel', () => new THREE.MeshPhysicalMaterial({ color: 0xffc400, roughness: 0.45, clearcoat: 0.6, clearcoatRoughness: 0.2, envMap: envMap(), envMapIntensity: 0.7, side: THREE.DoubleSide }));
+  const peel = cached('banana:peel', () => new THREE.MeshPhysicalMaterial({ color: 0xffc400, roughness: 0.42, clearcoat: 0.65, clearcoatRoughness: 0.18, envMapIntensity: 0.95, side: THREE.DoubleSide }));
   const brown = stdMat(0x6b4a1e, 0.7);
   const inner = stdMat(0xfff6c8, 0.6);
   const top = V3(0, 0.62, 0);
@@ -1584,7 +1716,7 @@ function starShape(outer, inner, rnd) {
 
 function buildStarParts() {
   const b = new Builder();
-  const mat = cached('star', () => new THREE.MeshPhysicalMaterial({ color: 0xffc107, emissive: 0xff8f00, emissiveIntensity: 0.22, roughness: 0.2, metalness: 0.1, clearcoat: 1, clearcoatRoughness: 0.05, envMap: envMap(), envMapIntensity: 1.1 }));
+  const mat = cached('star', () => new THREE.MeshPhysicalMaterial({ color: 0xffc107, emissive: 0xffa000, emissiveIntensity: 0.45, roughness: 0.14, metalness: 0.45, clearcoat: 1, clearcoatRoughness: 0.03, envMapIntensity: 1.55 }));
   const depth = 0.16, bev = 0.1;
   const g = new THREE.ExtrudeGeometry(starShape(0.55, 0.26, 0.06), { depth, bevelEnabled: true, bevelThickness: bev, bevelSize: 0.06, bevelSegments: 5, curveSegments: 6 });
   g.translate(0, 0, -depth / 2);
@@ -1600,7 +1732,7 @@ function buildStarParts() {
 
 function buildLightningParts() {
   const b = new Builder();
-  const mat = cached('bolt', () => new THREE.MeshPhysicalMaterial({ color: 0xffd000, emissive: 0xffa000, emissiveIntensity: 0.4, roughness: 0.25, clearcoat: 1, envMap: envMap(), envMapIntensity: 0.9 }));
+  const mat = cached('bolt', () => new THREE.MeshPhysicalMaterial({ color: 0xffd000, emissive: 0xffb000, emissiveIntensity: 0.75, roughness: 0.18, metalness: 0.35, clearcoat: 1, envMapIntensity: 1.4 }));
   const s = roundedShape([[-0.05, 0.62], [0.32, 0.62], [0.1, 0.16], [0.32, 0.16], [-0.22, -0.62], [-0.02, -0.06], [-0.24, -0.06]], 0.025);
   const g = new THREE.ExtrudeGeometry(s, { depth: 0.1, bevelEnabled: true, bevelThickness: 0.05, bevelSize: 0.04, bevelSegments: 4, curveSegments: 4 });
   g.translate(0, 0, -0.05);

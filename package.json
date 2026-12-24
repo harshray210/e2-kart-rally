@@ -1,0 +1,1 @@
+{ "name": "e2-kart-rally", "private": true, "type": "module", "scripts": { "start": "node scripts/mp-server.mjs" }, "engines": { "node": ">=18" } }

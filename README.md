@@ -1,21 +1,16 @@
-# E2 Kart Rally
+# E2 Kart Rally (CC0 Ultra Edition)
 
 🏁 **Play: https://openarcade.lol/e2-kart-rally**
 
-8 racers, 3 tracks, drift boost and items. Race, E2 Cup and Time Trial modes, free in your browser.
+A vibrant, Pixar-style 3D arcade kart racing game built with **Three.js**, upgraded with free CC0 HDRI skies, PBR textures and nature models (see `ASSETS-CREDITS.md`), post-processing, planar reflections and online multiplayer.
 
-## Controls
-- Desktop: Arrow keys / WASD to drive, Space to hop/drift, E / X / Left Shift to use item
-- Phone: on-screen touch buttons
+The binary CC0 assets are not stored in this repo. After cloning, fetch them with:
 
-## Credit / License
-Based on Turbo Kart Rally by BridgeMind, MIT License. See [LICENSE](LICENSE). Three.js is MIT licensed, see `vendor/three/LICENSE`.
+```bash
+node scripts/download-cc0-assets.mjs
+```
 
----
-
-# E2 Kart Rally (Round 2 — Pixar-Style 3D Edition)
-
-A vibrant, Pixar-style 3D arcade kart racing game built with **Three.js** — zero external assets, zero paid tools, zero backend, works **100% offline** by double-clicking `e2-kart-rally-all-in-one.html`.
+The game still runs without them, with procedural fallback graphics.
 
 Based on **Turbo Kart Rally** (MIT License) © 2026 BridgeMind. Three.js is included under its MIT License (`vendor/three/LICENSE`).
 
@@ -35,7 +30,19 @@ Double-click **`e2-kart-rally-all-in-one.html`** in any modern browser (Chrome, 
 - **Game Feel & HUD**: Live drift charge meter (Blue → Orange → Purple), incoming homing shell warning pill, best lap readout, subtle finish slow-motion, adaptive 4-tier Graphics setting (`AUTO / HIGH / MEDIUM / LOW`), separate **Music** & **SFX** toggles, crowd cheer on GO/finish.
 - **Full Mobile & Desktop Support**: Sliding multi-touch steering pad, big thumb buttons, portrait rotate hint, keyboard + gamepad menu navigation.
 
-## Run Locally (Source Folder)
+## Play Online Multiplayer (Human Players Only, Zero Bots!)
+Requires only Node.js (zero `npm install` packages needed):
+
+```bash
+node scripts/mp-server.mjs
+```
+
+1. Open `http://127.0.0.1:8088/` on your PC (friends on the **same Wi-Fi/LAN** open the printed `http://<YOUR-IP>:8088/` link — or deploy `scripts/mp-server.mjs` free to Render/Fly.io/Railway for internet play!).
+2. Click **🌐 MULTIPLAYER** → **CREATE ROOM** to get a 4-letter Room Code.
+3. Friends click **MULTIPLAYER**, type the code, and click **JOIN ROOM** (up to **8 human players, zero AI bots**).
+4. Pick your racer, host picks Track & Laps, then click **🏁 START RACE!**
+
+## Run Locally (Single-Player / Static Server)
 Serve this folder with any static HTTP server:
 
 ```bash

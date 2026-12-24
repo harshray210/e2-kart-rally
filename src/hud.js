@@ -273,6 +273,7 @@ export class HUD {
         </div>
       </div>`;
     this._bindTouchControls();
+    this._applySavedTouchConfig();
 
     // results (outside .hud so it stays visible independently)
     this.resultsEl = el('div', 'results hidden', uiRoot);
@@ -283,6 +284,35 @@ export class HUD {
     this._subscribe();
   }
 
+  getTouchConfig() {
+    try {
+      const raw = JSON.parse(localStorage.getItem('e2-touch-cfg') || '{}');
+      return {
+        scale: Math.max(0.85, Math.min(1.3, Number(raw.scale) || 1.0)),
+        opacity: Math.max(0.45, Math.min(1.0, Number(raw.opacity) || 1.0)),
+      };
+    } catch { return { scale: 1.0, opacity: 1.0 }; }
+  }
+  setTouchConfig(cfg = {}) {
+    const cur = this.getTouchConfig();
+    const next = {
+      scale: Math.max(0.85, Math.min(1.3, Number(cfg.scale ?? cur.scale) || 1.0)),
+      opacity: Math.max(0.45, Math.min(1.0, Number(cfg.opacity ?? cur.opacity) || 1.0)),
+    };
+    try { localStorage.setItem('e2-touch-cfg', JSON.stringify(next)); } catch {}
+    if (this.touchEl) {
+      this.touchEl.style.setProperty('--tc-scale', String(next.scale));
+      this.touchEl.style.setProperty('--tc-alpha', String(next.opacity));
+    }
+    return next;
+  }
+  _applySavedTouchConfig() {
+    const cfg = this.getTouchConfig();
+    if (this.touchEl) {
+      this.touchEl.style.setProperty('--tc-scale', String(cfg.scale));
+      this.touchEl.style.setProperty('--tc-alpha', String(cfg.opacity));
+    }
+  }
   setActions({ onPause, onMute, input }) {
     this.onPause = onPause || null;
     this.onMute = onMute || null;
@@ -294,7 +324,7 @@ export class HUD {
       this.sunFlareEl.style.opacity = '0';
       return;
     }
-    this.sunFlareEl.style.opacity = String(Math.min(0.55, strength));
+    this.sunFlareEl.style.opacity = String(Math.min(0.36, strength));
     this.sunFlareEl.style.setProperty('--sx', `${(nx * 100).toFixed(1)}%`);
     this.sunFlareEl.style.setProperty('--sy', `${(ny * 100).toFixed(1)}%`);
   }
@@ -340,6 +370,7 @@ export class HUD {
         e.preventDefault(); e.stopPropagation();
         b.setPointerCapture?.(e.pointerId);
         b.classList.add('pressed');
+        try { navigator.vibrate?.(12); } catch {}
         const patch = {}; patch[key] = val;
         this._input?.setTouch?.(patch);
       };
@@ -362,6 +393,7 @@ export class HUD {
       itemBtn.addEventListener('pointerdown', (e) => {
         e.preventDefault(); e.stopPropagation();
         itemBtn.classList.add('pressed');
+        try { navigator.vibrate?.(20); } catch {}
         this._input?.triggerTouchItem?.();
         setTimeout(() => itemBtn.classList.remove('pressed'), 160);
       });
@@ -660,9 +692,9 @@ export class HUD {
       this.driftFill.style.width = '0%';
     }
 
-    // Incoming homing red/blue shell warning alert!
+    // Incoming homing red/blue shell warning alert (ONLY during active racing — never on grid!)
     let warn = null;
-    if (itemSystem && typeof itemSystem.incomingWarning === 'function') {
+    if (race && race.phase === 'racing' && itemSystem && typeof itemSystem.incomingWarning === 'function') {
       try { warn = itemSystem.incomingWarning(player); } catch (e) { warn = null; }
     }
     const wk = warn ? warn.type : '';

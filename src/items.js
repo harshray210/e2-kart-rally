@@ -209,19 +209,43 @@ export class ItemSystem {
     this._hazards = [];
     this._rouletteOut = { spinning: false, displayItem: null };
 
+    const boxGlowGeo = new THREE.PlaneGeometry(2.6, 2.6).rotateX(-Math.PI / 2);
+    const boxGlowTex = (() => {
+      const gc = document.createElement('canvas'); gc.width = gc.height = 128;
+      const gg = gc.getContext('2d');
+      const gr = gg.createRadialGradient(64, 64, 6, 64, 64, 62);
+      gr.addColorStop(0.0, 'rgba(20,16,38,0.62)');
+      gr.addColorStop(0.45, 'rgba(130,220,255,0.28)');
+      gr.addColorStop(0.72, 'rgba(255,140,240,0.12)');
+      gr.addColorStop(1.0, 'rgba(0,0,0,0)');
+      gg.fillStyle = gr; gg.fillRect(0, 0, 128, 128);
+      const t = new THREE.CanvasTexture(gc); t.colorSpace = THREE.SRGBColorSpace; return t;
+    })();
+    const boxGlowMat = new THREE.MeshBasicMaterial({
+      map: boxGlowTex, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+    });
+    this._boxGlowRes = { boxGlowGeo, boxGlowTex, boxGlowMat };
+
     const positions = track?.itemBoxPositions || [];
     for (let i = 0; i < positions.length; i++) {
       const p = positions[i];
       if (!p) continue;
       const base = new THREE.Vector3(finite(p.x), finite(p.y), finite(p.z));
+      let groundY = base.y - 1.25;
       try {
         const info = track.getSurfaceInfo?.(base);
-        if (info && Number.isFinite(info.height) && base.y < info.height + 1.1) base.y = info.height + 1.3;
+        if (info && Number.isFinite(info.height)) {
+          groundY = info.height + 0.04;
+          if (base.y < info.height + 1.1) base.y = info.height + 1.3;
+        }
       } catch (_) { /* ignore */ }
       const holder = buildItemVisual('item_box');
       holder.position.copy(base);
       this.group.add(holder);
-      this.boxes.push({ base, holder, active: true, timer: 0, scaleT: 1, phase: i * 0.7 });
+      const glow = new THREE.Mesh(boxGlowGeo, boxGlowMat);
+      glow.position.set(base.x, groundY, base.z);
+      this.group.add(glow);
+      this.boxes.push({ base, holder, glow, active: true, timer: 0, scaleT: 1, phase: i * 0.7 });
     }
   }
 
@@ -290,6 +314,12 @@ export class ItemSystem {
     for (const list of this.pools.values()) for (const h of list) if (h.userData.fallback) disposeOnce(h);
     this.boxes.length = 0;
     this.pools.clear();
+    if (this._boxGlowRes) {
+      this._boxGlowRes.boxGlowGeo.dispose();
+      this._boxGlowRes.boxGlowTex.dispose();
+      this._boxGlowRes.boxGlowMat.dispose();
+      this._boxGlowRes = null;
+    }
     if (fallbackCache) {
       // shared fallback assets: dispose & rebuild lazily next race
       Object.values(fallbackCache).forEach((x) => x?.dispose?.());
@@ -303,8 +333,9 @@ export class ItemSystem {
     for (const b of this.boxes) {
       const h = b.holder;
       if (!b.active) {
+        if (b.glow) b.glow.visible = false;
         b.timer -= dt;
-        if (b.timer <= 0) { b.active = true; b.scaleT = 0; h.visible = true; }
+        if (b.timer <= 0) { b.active = true; b.scaleT = 0; h.visible = true; if (b.glow) b.glow.visible = true; }
         else continue;
       }
       if (b.scaleT < 1) b.scaleT = Math.min(1, b.scaleT + dt / BOX_SCALE_IN);
@@ -334,6 +365,7 @@ export class ItemSystem {
     b.timer = BOX_RESPAWN;
     b.holder.visible = false;
     bus.emit('item:pickup', { kart, position: b.base });
+    if (kart._remote) return; // their own device rolls their item
     if (kart.item == null && !this.roulettes.has(kart) && !kart.finished) {
       const final = this._rollItem(kart);
       const dur = kart.isPlayer ? ROULETTE_PLAYER : ROULETTE_AI_MIN + Math.random() * (ROULETTE_AI_MAX - ROULETTE_AI_MIN);
@@ -442,10 +474,26 @@ export class ItemSystem {
     }
   }
 
+  /** Replay an item another player used. */
+  remoteUse(kart, item, p, flags) {
+    const keep = { pos: kart.position.clone(), h: kart.heading, spd: kart.speed, t: kart.trackT, input: kart.input };
+    kart.position.set(p.x, p.y, p.z);
+    Object.assign(kart, { heading: p.h, speed: p.spd, trackT: p.t, input: flags || {} });
+    try {
+      if (item === 'banana') this._spawnBanana(kart);
+      else if (item === 'green_shell' || item === 'red_shell') this._spawnShell(kart, item);
+      else if (item === 'blue_shell') this._spawnBlue(kart);
+      else if (item === 'lightning') this._lightning(kart);
+    } finally {
+      kart.position.copy(keep.pos);
+      Object.assign(kart, { heading: keep.h, speed: keep.spd, trackT: keep.t, input: keep.input });
+    }
+  }
+
   _lightning(by) {
     bus.emit('item:lightning', { by });
     for (const k of this.karts) {
-      if (!k || k === by) continue;
+      if (!k || k === by || k._remote) continue;
       if (finite(k.starTimer) > 0) continue;
       k.applyHit?.('shrink');
       // lose held item (and roulette)
@@ -808,6 +856,7 @@ export class ItemSystem {
 
   _hitKart(kart, kind, item, by) {
     if (finite(kart.starTimer) > 0 || finite(kart.invulnTimer) > 0) return false;
+    if (kart._remote) return true; // the victim's device applies the hit
     kart.applyHit?.(kind);
     bus.emit('item:hit', { kart, item, by });
     return true;

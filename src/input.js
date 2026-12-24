@@ -135,7 +135,8 @@ export class InputController {
       const ax = pad.axes?.[0] ?? 0;
       const ay = pad.axes?.[1] ?? 0;
       if (Math.abs(ax) > STICK_DEADZONE) {
-        this.gpSteer = Math.sign(ax) * Math.min(1, (Math.abs(ax) - STICK_DEADZONE) / (1 - STICK_DEADZONE));
+        const lin = Math.min(1, (Math.abs(ax) - STICK_DEADZONE) / (1 - STICK_DEADZONE));
+        this.gpSteer = Math.sign(ax) * Math.pow(lin, 1.32); // smooth Xbox/PS precision curve!
       }
       if (held.left) this.gpSteer = -1;
       if (held.right) this.gpSteer = 1;
@@ -166,6 +167,27 @@ export class InputController {
     this._pollGamepad();
     if (this.latch[action]) { this.latch[action] = false; return true; }
     return false;
+  }
+
+  /** Safe haptic vibration for both Xbox/PS gamepads (dual-rumble) and Android phones! */
+  rumble(strong = 0.5, weak = 0.3, ms = 90) {
+    try {
+      const pads = typeof navigator !== 'undefined' && navigator.getGamepads ? navigator.getGamepads() : null;
+      if (pads) {
+        for (const p of pads) {
+          if (p && p.connected !== false && p.vibrationActuator?.playEffect) {
+            p.vibrationActuator.playEffect('dual-rumble', {
+              startDelay: 0, duration: ms,
+              strongMagnitude: Math.max(0, Math.min(1, strong)),
+              weakMagnitude: Math.max(0, Math.min(1, weak)),
+            }).catch(() => {});
+          }
+        }
+      }
+      if (this.lastDevice === 'touch' && typeof navigator !== 'undefined' && navigator.vibrate) {
+        navigator.vibrate(Math.max(10, Math.min(200, ms | 0)));
+      }
+    } catch {}
   }
 
   /** Set touch control state from HUD touch buttons. */

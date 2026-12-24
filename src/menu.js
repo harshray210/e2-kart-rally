@@ -3,6 +3,7 @@ import { bus } from './events.js';
 import { CHARACTERS, GAME_TITLE, TRACKS, MODES } from './config.js';
 import { getTrackStats, getCupTrophy } from './progress.js';
 import { formatTime } from './race.js';
+import { defaultServerUrl } from './mp.js';
 
 const hex = (c) => '#' + (c >>> 0).toString(16).padStart(6, '0').slice(-6);
 const DIFFS = ['easy', 'normal', 'hard'];
@@ -27,7 +28,8 @@ const CONTROLS_HTML = `
   <div class="ctl"><span class="kc">E</span><span class="kc">X</span><span class="kc wide">L-SHIFT</span> Use item</div>
   <div class="ctl"><span class="kc">C</span> Look back</div>
   <div class="ctl"><span class="kc wide">ESC</span><span class="kc">P</span> Pause</div>
-  <div class="ctl"><span class="kc">M</span> Mute</div>`;
+  <div class="ctl"><span class="kc">M</span> Mute</div>
+  <div class="ctl"><span class="kc wide">PAD</span> Stick · RT/LT · RB/LB</div>`;
 
 export class Menu {
   constructor(uiRoot, handlers = {}) {
@@ -57,6 +59,7 @@ export class Menu {
     this._buildTitle();
     this._buildSelect();
     this._buildTrackSelect();
+    this._buildMultiplayer();
     this._buildPause();
     this._buildLoading();
 
@@ -99,7 +102,10 @@ export class Menu {
         <div class="logo-swoosh"></div>
       </div>
       <div class="title-cta">
-        <button class="btn primary play-btn">▶ PLAY</button>
+        <div class="title-btn-row">
+          <button class="btn primary play-btn">▶ PLAY</button>
+          <button class="btn mp-open-btn">🌐 MULTIPLAYER</button>
+        </div>
         <div class="title-mode-row">
           ${MODES.map((m) => `<button class="mode-pill" data-m="${m.id}">${m.name}</button>`).join('')}
         </div>
@@ -117,10 +123,14 @@ export class Menu {
         <button class="btn thp-close">GOT IT</button>
       </div>
       <div class="title-foot">
-        <span class="credit-text">E2 Kart Rally · based on Turbo Kart Rally (MIT) © BridgeMind</span>
+        <span class="credit-text">E2 Kart Rally</span>
       </div>`;
     const playBtn = t.querySelector('.play-btn');
     playBtn.addEventListener('click', (e) => { e.stopPropagation(); if (this.screen === 'title') this._toSelect(); });
+    t.querySelector('.mp-open-btn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (this.screen === 'title') { bus.emit('ui:confirm'); this.showMultiplayer(); this.h.onScreen && this.h.onScreen('mp'); }
+    });
     this._titleModes = [...t.querySelectorAll('.mode-pill')];
     this._titleModes.forEach((btn) => {
       btn.addEventListener('click', (e) => {
@@ -370,6 +380,267 @@ export class Menu {
     this.h.onStart && this.h.onStart(this.settings);
   }
 
+  _buildMultiplayer() {
+    const m = this.mpEl = el('div', 'screen mp-screen', this.uiRoot);
+    let savedName = 'Racer';
+    try { savedName = localStorage.getItem('e2-mp-name') || 'Racer'; } catch {}
+    m.innerHTML = `
+      <div class="mp-panel">
+        <div class="mp-header">
+          <div class="sel-title mp-title">ONLINE MULTIPLAYER</div>
+          <button class="sel-back mp-back">← BACK</button>
+        </div>
+        <div class="mp-entry">
+          <label class="mp-field">
+            <span>YOUR NAME</span>
+            <input class="mp-input mp-name" type="text" maxlength="14" value="${savedName.replace(/"/g, '')}" placeholder="Your name">
+          </label>
+          <div class="mp-top-actions">
+            <button class="btn primary mp-quick">⚡ QUICK JOIN</button>
+            <button class="btn mp-create">➕ CREATE ROOM</button>
+          </div>
+          <div class="mp-open-wrap">
+            <div class="mp-open-head">
+              <span>OPEN ROOMS</span>
+              <button class="mp-refresh" type="button" title="Refresh rooms">↻</button>
+            </div>
+            <div class="mp-open-list">
+              <div class="mp-open-empty">Checking live rooms...</div>
+            </div>
+          </div>
+          <div class="mp-status"></div>
+          <div class="mp-divider"><span>OR JOIN WITH CODE</span></div>
+          <div class="mp-join-box">
+            <input class="mp-input mp-code-in" type="text" maxlength="4" placeholder="CODE">
+            <button class="btn mp-join">JOIN</button>
+          </div>
+          <details class="mp-srv-wrap">
+            <summary>Server URL (auto-filled)</summary>
+            <input class="mp-input mp-url" type="text" value="${defaultServerUrl()}">
+          </details>
+          <div class="mp-note">Human players only (2–8 racers, zero bots). Host any room and friends can Quick Join in 1 tap!</div>
+        </div>
+        <div class="mp-lobby hidden">
+          <div class="mp-code-bar">
+            <div class="mp-code-label">ROOM CODE</div>
+            <button class="mp-code-big" title="Click to copy invite link">----</button>
+            <span class="mp-copy-hint">Click to copy invite link</span>
+          </div>
+          <div class="mp-players"></div>
+          <div class="mp-picker-label">PICK YOUR RACER</div>
+          <div class="mp-picker">
+            ${CHARACTERS.map((ch, i) => `<button class="mp-ch" data-i="${i}" style="--kc:${hex(ch.color)}">${ch.name}</button>`).join('')}
+          </div>
+          <div class="mp-settings">
+            <label class="mp-set"><span>TRACK</span>
+              <select class="mp-track">${TRACKS.map((tr) => `<option value="${tr.id}">${tr.name}</option>`).join('')}</select>
+            </label>
+            <label class="mp-set"><span>LAPS</span>
+              <select class="mp-laps">${LAPS.map((l) => `<option value="${l}" ${l === 3 ? 'selected' : ''}>${l} Laps</option>`).join('')}</select>
+            </label>
+          </div>
+          <div class="mp-lobby-foot">
+            <button class="btn mp-leave">LEAVE</button>
+            <button class="btn primary mp-start">🏁 START RACE!</button>
+          </div>
+          <div class="mp-wait hidden">Waiting for host to start...</div>
+        </div>
+      </div>`;
+
+    const nameIn = m.querySelector('.mp-name');
+    const codeIn = m.querySelector('.mp-code-in');
+    const urlIn = m.querySelector('.mp-url');
+    const statusEl = m.querySelector('.mp-status');
+    const setStatus = (msg, err = false) => {
+      statusEl.textContent = msg || '';
+      statusEl.classList.toggle('err', !!err);
+    };
+    const saveName = () => { try { localStorage.setItem('e2-mp-name', nameIn.value.trim() || 'Racer'); } catch {} };
+
+    const joinWithCode = async (code) => {
+      saveName();
+      const c = String(code || '').trim().toUpperCase();
+      if (c.length < 3) { setStatus('Enter the 4-letter room code', true); return; }
+      setStatus(`Joining room ${c}...`);
+      try {
+        await this.h.onMPJoin?.({
+          code: c,
+          name: nameIn.value.trim() || 'Guest',
+          characterIndex: this.charIndex,
+          url: urlIn.value.trim(),
+        });
+        setStatus('');
+      } catch (e) { setStatus(e.message || 'Could not join', true); }
+    };
+    const refreshRooms = async () => {
+      const listEl = m.querySelector('.mp-open-list');
+      if (listEl && !listEl.querySelector('.mp-orow')) listEl.innerHTML = '<div class="mp-open-empty">Checking live rooms...</div>';
+      try {
+        await this.h.onMPListRooms?.(urlIn.value.trim());
+      } catch (e) {
+        if (listEl && !listEl.querySelector('.mp-orow')) {
+          listEl.innerHTML = '<div class="mp-open-empty">Could not reach server — tap Create Room or check Server URL</div>';
+        }
+      }
+    };
+
+    m.querySelector('.mp-back').addEventListener('click', () => {
+      if (this.h.onMPLeave) this.h.onMPLeave();
+      this._toTitle();
+    });
+    m.querySelector('.mp-quick').addEventListener('click', async () => {
+      saveName();
+      setStatus('Finding an open room...');
+      try {
+        await this.h.onMPQuickJoin?.({
+          name: nameIn.value.trim() || 'Guest',
+          characterIndex: this.charIndex,
+          url: urlIn.value.trim(),
+        });
+        setStatus('');
+      } catch (e) { setStatus(e.message || 'Could not connect', true); }
+    });
+    m.querySelector('.mp-create').addEventListener('click', async () => {
+      saveName();
+      setStatus('Connecting...');
+      try {
+        await this.h.onMPCreate?.({
+          name: nameIn.value.trim() || 'Host',
+          characterIndex: this.charIndex,
+          trackId: TRACKS[this.trackIndex].id,
+          laps: LAPS[this.lapsIndex],
+          url: urlIn.value.trim(),
+        });
+        setStatus('');
+      } catch (e) { setStatus(e.message || 'Could not connect', true); }
+    });
+    m.querySelector('.mp-join').addEventListener('click', () => joinWithCode(codeIn.value));
+    codeIn.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); joinWithCode(codeIn.value); }
+    });
+    m.querySelector('.mp-refresh').addEventListener('click', refreshRooms);
+    m.querySelector('.mp-open-list').addEventListener('click', (e) => {
+      const row = e.target.closest('.mp-orow');
+      if (row && row.dataset.code) joinWithCode(row.dataset.code);
+    });
+    m.querySelector('.mp-code-big').addEventListener('click', (e) => {
+      const code = e.currentTarget.textContent.trim();
+      const canUrl = /^https?:$/i.test(location.protocol);
+      const text = canUrl ? `${location.origin}${location.pathname}?room=${encodeURIComponent(code)}` : code;
+      navigator.clipboard?.writeText(text).catch(() => {});
+      const hint = m.querySelector('.mp-copy-hint');
+      if (hint) {
+        hint.textContent = canUrl ? 'Invite link copied!' : 'Code copied!';
+        setTimeout(() => { hint.textContent = 'Click to copy invite link'; }, 1600);
+      }
+    });
+    this._mpJoinCode = joinWithCode;
+    this._mpRefreshRooms = refreshRooms;
+    m.querySelectorAll('.mp-ch').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = +btn.dataset.i;
+        this.charIndex = idx;
+        bus.emit('ui:move');
+        this.h.onMPPick?.(idx, nameIn.value.trim() || 'Racer');
+      });
+    });
+    const trSel = m.querySelector('.mp-track');
+    const lpSel = m.querySelector('.mp-laps');
+    const sendSet = () => this.h.onMPSettings?.({ trackId: trSel.value, laps: +lpSel.value });
+    trSel.addEventListener('change', sendSet);
+    lpSel.addEventListener('change', sendSet);
+    m.querySelector('.mp-leave').addEventListener('click', () => {
+      this.h.onMPLeave?.();
+      this.renderMPRoom(null, null);
+      this._mpRefreshRooms?.();
+    });
+    m.querySelector('.mp-start').addEventListener('click', () => {
+      bus.emit('ui:confirm');
+      this.h.onMPStart?.();
+    });
+    this._mpStatus = setStatus;
+  }
+
+  setMPError(msg) { if (this._mpStatus) this._mpStatus(msg, true); }
+  setMPStatus(msg, err = false) { if (this._mpStatus) this._mpStatus(msg, err); }
+
+  renderMPRooms(list) {
+    const m = this.mpEl;
+    if (!m) return;
+    const rooms = Array.isArray(list) ? list : [];
+    const quickBtn = m.querySelector('.mp-quick');
+    if (quickBtn) {
+      quickBtn.innerHTML = rooms.length
+        ? `⚡ QUICK JOIN <span class="mp-qbadge">${rooms.length}</span>`
+        : '⚡ QUICK JOIN';
+    }
+    const listEl = m.querySelector('.mp-open-list');
+    if (!listEl) return;
+    if (!rooms.length) {
+      listEl.innerHTML = '<div class="mp-open-empty">No open rooms yet — tap <b>Create Room</b> to host!</div>';
+      return;
+    }
+    const esc = (s) => String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    listEl.innerHTML = rooms.map((r) => {
+      const tr = TRACKS.find((t) => t.id === r.trackId) || TRACKS[0];
+      return `<button type="button" class="mp-orow" data-code="${esc(r.code)}">
+        <span class="mp-o-main">
+          <span class="mp-o-host">${esc(r.host || 'Host')}'s Room</span>
+          <span class="mp-o-meta">${esc(tr.name)} · ${r.laps || 3} Laps · <b>#${esc(r.code)}</b></span>
+        </span>
+        <span class="mp-o-count">${r.count || 1}/8</span>
+        <span class="mp-o-join">JOIN</span>
+      </button>`;
+    }).join('');
+  }
+
+  renderMPRoom(room, youId) {
+    const m = this.mpEl;
+    if (!m) return;
+    const entry = m.querySelector('.mp-entry');
+    const lobby = m.querySelector('.mp-lobby');
+    if (!room) {
+      entry.classList.remove('hidden');
+      lobby.classList.add('hidden');
+      return;
+    }
+    entry.classList.add('hidden');
+    lobby.classList.remove('hidden');
+    const isHost = youId && room.hostId === youId;
+    m.querySelector('.mp-code-big').textContent = room.code;
+    const plEl = m.querySelector('.mp-players');
+    plEl.innerHTML = room.players.map((p) => {
+      const ch = CHARACTERS[p.characterIndex] || CHARACTERS[0];
+      const url = this.portrait(ch);
+      return `<div class="mp-prow ${p.id === youId ? 'you' : ''}" style="--kc:${hex(ch.color)}">
+        <div class="mp-av">${url ? `<img src="${url}" alt="">` : ch.name[0]}</div>
+        <div class="mp-pname">${p.name.replace(/</g, '&lt;')} ${p.id === youId ? '<em>YOU</em>' : ''}</div>
+        <div class="mp-pracer">${ch.name}</div>
+        ${p.isHost ? '<span class="mp-host">HOST</span>' : ''}
+      </div>`;
+    }).join('');
+    const me = room.players.find((p) => p.id === youId);
+    m.querySelectorAll('.mp-ch').forEach((b, i) => {
+      const owner = room.players.find((p) => p.id !== youId && p.characterIndex === i);
+      const ch = CHARACTERS[i];
+      b.classList.toggle('active', me ? me.characterIndex === i : i === this.charIndex);
+      b.classList.toggle('taken', !!owner);
+      b.disabled = !!owner;
+      b.textContent = owner ? `${ch.name} · TAKEN` : ch.name;
+      b.title = owner ? `Picked by ${owner.name}` : ch.name;
+    });
+    const trSel = m.querySelector('.mp-track');
+    const lpSel = m.querySelector('.mp-laps');
+    trSel.value = room.trackId;
+    lpSel.value = String(room.laps);
+    trSel.disabled = !isHost;
+    lpSel.disabled = !isHost;
+    const startBtn = m.querySelector('.mp-start');
+    const waitEl = m.querySelector('.mp-wait');
+    startBtn.classList.toggle('hidden', !isHost);
+    waitEl.classList.toggle('hidden', !!isHost);
+  }
+
   _buildPause() {
     const p = this.pauseEl = el('div', 'screen pause-screen', this.uiRoot);
     p.innerHTML = `
@@ -382,6 +653,10 @@ export class Menu {
         <button class="btn" data-a="music">MUSIC: ON</button>
         <button class="btn" data-a="sfx">SFX: ON</button>
         <button class="btn" data-a="quit">MAIN MENU</button>
+        <div class="touch-cfg">
+          <label><span>Touch Size</span><input type="range" min="0.85" max="1.30" step="0.05" value="1" data-tc="scale" /></label>
+          <label><span>Touch Opacity</span><input type="range" min="0.45" max="1.00" step="0.05" value="1" data-tc="opacity" /></label>
+        </div>
         <div class="controls-help compact">${CONTROLS_HTML}</div>
       </div>`;
     this.pauseBtns = [...p.querySelectorAll('.btn')];
@@ -389,6 +664,21 @@ export class Menu {
       b.addEventListener('mouseenter', () => { if (this.pauseIndex !== i) { this.pauseIndex = i; this._refreshPause(); bus.emit('ui:move'); } });
       b.addEventListener('click', () => this._pauseAct(b.dataset.a));
     });
+    const tcScale = p.querySelector('[data-tc="scale"]');
+    const tcAlpha = p.querySelector('[data-tc="opacity"]');
+    const emitTc = () => {
+      const cfg = { scale: Number(tcScale?.value || 1), opacity: Number(tcAlpha?.value || 1) };
+      bus.emit('ui:touchCfg', cfg);
+    };
+    if (tcScale && tcAlpha) {
+      try {
+        const saved = JSON.parse(localStorage.getItem('e2-touch-cfg') || '{}');
+        if (saved.scale) tcScale.value = String(saved.scale);
+        if (saved.opacity) tcAlpha.value = String(saved.opacity);
+      } catch {}
+      tcScale.addEventListener('input', emitTc);
+      tcAlpha.addEventListener('input', emitTc);
+    }
   }
 
   _buildLoading() {
@@ -397,7 +687,7 @@ export class Menu {
 
   // ------------------------------------------------------------------ screens
   _showOnly(elm) {
-    for (const s of [this.titleEl, this.selectEl, this.trackEl, this.pauseEl, this.loadingEl]) {
+    for (const s of [this.titleEl, this.selectEl, this.trackEl, this.mpEl, this.pauseEl, this.loadingEl]) {
       if (s) s.classList.toggle('active', s === elm);
     }
   }
@@ -412,6 +702,10 @@ export class Menu {
     this.screen = 'tracks';
     this._refreshTrackCards();
     this._showOnly(this.trackEl);
+  }
+  showMultiplayer() {
+    this.screen = 'mp';
+    this._showOnly(this.mpEl);
   }
   showPause() { this.screen = 'pause'; this.pauseIndex = 0; this._refreshPause(); this._showOnly(this.pauseEl); }
   showLoading(text = 'LOADING') {
@@ -508,6 +802,8 @@ export class Menu {
 
   // ------------------------------------------------------------------ input
   _key(e) {
+    const tag = e.target && e.target.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
     const c = e.code;
     const isEnter = c === 'Enter' || c === 'NumpadEnter' || c === 'Space';
     if (this.screen === 'title') {

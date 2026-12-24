@@ -18,13 +18,13 @@ export class ChaseCamera {
     this.camera = camera;
     this.target = null;
 
-    // tuning
-    this.baseFov = 70;
-    this.maxFov = 84;
-    this.distance = 6.5;
-    this.height = 2.6;
-    this.lookAhead = 3.0;
-    this.lookHeight = 0.55;
+    // tuning — heroic close AAA Pixar chase framing!
+    this.baseFov = 64;
+    this.maxFov = 80;
+    this.distance = 5.1;
+    this.height = 2.05;
+    this.lookAhead = 3.2;
+    this.lookHeight = 0.62;
 
     // state
     this.yaw = 0;
@@ -142,16 +142,16 @@ export class ChaseCamera {
       if (mode === 'intro') {
         const t = smoothstep(clamp(this.modeTime / INTRO_TIME, 0, 1));
         const baseYaw = this.modeYaw;
-        const a = baseYaw + lerp(0.7, PI, t) + Math.sin(t * PI) * 0.6;
-        const r = lerp(28, this.distance, t);
-        const h = lerp(13, this.height, t);
-        const cx = Math.sin(baseYaw) * lerp(10, 0, t), cz = Math.cos(baseYaw) * lerp(10, 0, t);
+        const a = baseYaw + lerp(0.55, PI, t) + Math.sin(t * PI) * 0.45;
+        const r = lerp(13.5, this.distance, t);
+        const h = lerp(3.2, this.height, t);
+        const cx = Math.sin(baseYaw) * lerp(4.5, 0, t), cz = Math.cos(baseYaw) * lerp(4.5, 0, t);
         this._desired.set(cx + Math.sin(a) * r, h, cz + Math.cos(a) * r);
         const fx = Math.sin(baseYaw), fz = Math.cos(baseYaw);
-        this._desiredLook.set(fx * lerp(8, this.lookAhead, t), lerp(0.5, this.lookHeight, t), fz * lerp(8, this.lookAhead, t));
+        this._desiredLook.set(fx * lerp(2.5, this.lookAhead, t), lerp(0.75, this.lookHeight, t), fz * lerp(2.5, this.lookAhead, t));
         this.yaw = baseYaw;
         posRate = 1000; yRate = 1000; lookRate = 1000; // direct (deterministic path)
-        fovTarget = lerp(58, this.baseFov, t);
+        fovTarget = lerp(52, this.baseFov, t);
       } else if (mode === 'finish') {
         const a = this.modeYaw + PI + this.modeTime * 0.32;
         const r = 7.5 + Math.min(this.modeTime, 4) * 0.4;

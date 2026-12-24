@@ -1,9 +1,7 @@
 // Turbo Kart Rally — bootstrap, renderer, post-processing, game state machine and main loop.
 import * as THREE from 'three';
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { createPostFX } from './postfx.js';
+import { preloadCC0Assets } from './cc0-assets.js';
 import { bus } from './events.js';
 import { CHARACTERS, RACE, PHYSICS, TRACKS, CUP_POINTS } from './config.js';
 import { getTrackStats, recordTrackResult, recordCupResult, loadGhost, saveGhost } from './progress.js';
@@ -11,6 +9,7 @@ import { RaceManager } from './race.js';
 import { HUD } from './hud.js';
 import { Menu } from './menu.js';
 import { AudioEngine } from './audio.js';
+import { MPClient } from './mp.js';
 import * as trackMod from './track.js';
 import * as kartMod from './kart.js';
 import * as aiMod from './ai.js';
@@ -40,54 +39,56 @@ function safe(tag, fn) {
 const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '') || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
 const canvas = document.getElementById('game-canvas');
 const uiRoot = document.getElementById('ui-root');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-const baseDpr = Math.min(window.devicePixelRatio || 1, isMobile ? 1.5 : 2);
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+const baseDpr = Math.min(window.devicePixelRatio || 1, isMobile ? 1.25 : 1.5);
 renderer.setPixelRatio(baseDpr);
 renderer.setSize(window.innerWidth, window.innerHeight, false);
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.06;
+renderer.toneMapping = THREE.NoToneMapping; // Handled in linear HDR inside postfx ACES CinemaGradePass!
+renderer.toneMappingExposure = 1.0;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
-const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.1, 3200);
+// Tightened 0.5..2200 frustum gives ~10x better depth-buffer precision for TAA & shadows!
+const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.5, 2200);
 camera.position.set(0, 30, 60);
 
 const fallbackScene = new THREE.Scene();
 fallbackScene.background = new THREE.Color(0x41a6f7);
 
-const composer = new EffectComposer(renderer);
-composer.setPixelRatio(baseDpr);
-composer.setSize(window.innerWidth, window.innerHeight);
-const renderPass = new RenderPass(fallbackScene, camera);
-composer.addPass(renderPass);
-const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.21, 0.36, 0.88);
-composer.addPass(bloom);
-composer.addPass(new OutputPass());
+const postfx = createPostFX(renderer, fallbackScene, camera, window.innerWidth, window.innerHeight, baseDpr);
+const renderPass = postfx.renderPass;
+const composer = postfx.composer;
 
-// Adaptive 4-tier FPS quality manager: keeps 60fps smooth on desktop AND playable on mid-range phones!
+// Adaptive 4-tier FPS quality manager: Auto (default smooth 60fps w/ DRS hysteresis), High, Medium, Low
 const QUALITY_MODES = ['auto', 'high', 'medium', 'low'];
 const perf = {
-  userMode: 'auto',   // 'auto' | 'high' | 'medium' | 'low'
-  activeTier: isMobile ? 'medium' : 'high', // 'high' | 'medium' | 'low'
-  frames: 0, elapsed: 0, slowCount: 0, fastCount: 0,
-  useComposer: !isMobile,
+  userMode: 'auto',   // Auto default (starts at High on desktop; engages DRS only if FPS dips!)
+  activeTier: 'high', // 'high' | 'medium' | 'low'
+  frames: 0, elapsed: 0, slowCount: 0, fastCount: 0, drsSlow: 0, drsFast: 0, drsCooldown: 0,
+  drsScale: null,
+  useComposer: true,
   applyTier(tier) {
     perf.activeTier = tier;
-    const dprCap = tier === 'high' ? (isMobile ? 1.5 : 2.0) : tier === 'medium' ? 1.25 : 1.0;
-    const dpr = Math.min(window.devicePixelRatio || 1, dprCap);
+    const dprCap = tier === 'high' ? (isMobile ? 1.25 : 1.5) : tier === 'medium' ? 1.2 : 1.0;
+    const minCap = isMobile ? 0.75 : 0.80;
+    const effCap = (perf.userMode === 'auto' && perf.drsScale != null) ? Math.min(dprCap, Math.max(minCap, perf.drsScale)) : dprCap;
+    const dpr = Math.min(window.devicePixelRatio || 1, effCap);
     renderer.setPixelRatio(dpr);
     renderer.setSize(window.innerWidth, window.innerHeight, false);
-    perf.useComposer = tier === 'high';
-    bloom.enabled = tier === 'high';
-    composer.setPixelRatio(dpr);
-    composer.setSize(window.innerWidth, window.innerHeight);
+    perf.useComposer = tier !== 'low';
+    renderer.toneMapping = perf.useComposer ? THREE.NoToneMapping : THREE.ACESFilmicToneMapping;
+    postfx.setTier(tier);
+    postfx.setSize(window.innerWidth, window.innerHeight, dpr);
     if (world && world.track && world.track.setShadowQuality) world.track.setShadowQuality(tier);
-    if (world && world.effects) world.effects.qualityScale = tier === 'high' ? 1.0 : tier === 'medium' ? 0.72 : 0.45;
+    if (world && world.track && world.track.setReflectionsEnabled) world.track.setReflectionsEnabled(tier !== 'low');
+    if (world && world.effects) world.effects.qualityScale = tier === 'high' ? 1.35 : tier === 'medium' ? 0.85 : 0.45;
+    _pauseNeedsFrame = true;
   },
   cycleUserMode() {
     const idx = (QUALITY_MODES.indexOf(perf.userMode) + 1) % QUALITY_MODES.length;
     perf.userMode = QUALITY_MODES[idx];
+    perf.drsScale = null; perf.drsSlow = 0; perf.drsFast = 0; perf.drsCooldown = 0; perf.slowCount = 0; perf.fastCount = 0;
     if (perf.userMode === 'auto') perf.applyTier(isMobile ? 'medium' : 'high');
     else perf.applyTier(perf.userMode);
     return perf.userMode;
@@ -98,20 +99,50 @@ const perf = {
     if (rawDt <= 0 || rawDt > 0.5) return;
     perf.frames++;
     perf.elapsed += rawDt;
-    if (perf.elapsed < 1.5) return;
+    if (perf.drsCooldown > 0) perf.drsCooldown -= rawDt;
+    if (perf.elapsed < 1.2) return;
     const fps = perf.frames / perf.elapsed;
     perf.frames = 0; perf.elapsed = 0;
+    // Emergency tier downgrade checked BEFORE DRS so slideshow GPUs drop immediately!
     if (fps < 30 && perf.activeTier !== 'low') {
+      perf.slowCount++; perf.fastCount = 0; perf.drsSlow = 0; perf.drsFast = 0;
+      if (perf.slowCount >= 2) { perf.drsScale = null; perf.applyTier('low'); perf.slowCount = 0; }
+      return;
+    }
+    // Lightweight Dynamic Resolution Scaling (DRS) with 3-window hysteresis up & down + 4s cooldown
+    const maxCap = perf.activeTier === 'high' ? (isMobile ? 1.25 : 1.5) : perf.activeTier === 'medium' ? 1.2 : 1.0;
+    const minCap = isMobile ? 0.75 : 0.80;
+    perf.drsScale = perf.drsScale ?? maxCap;
+    if (fps < 50 && perf.drsScale > minCap && perf.drsCooldown <= 0) {
+      perf.drsSlow++; perf.drsFast = 0; perf.fastCount = 0;
+      if (perf.drsSlow >= 3) {
+        perf.drsScale = Math.max(minCap, perf.drsScale - 0.12);
+        const dpr = Math.min(window.devicePixelRatio || 1, perf.drsScale);
+        renderer.setPixelRatio(dpr); renderer.setSize(window.innerWidth, window.innerHeight, false);
+        postfx.setSize(window.innerWidth, window.innerHeight, dpr);
+        perf.drsSlow = 0; perf.drsCooldown = 4.0;
+        return;
+      }
+    } else if (fps > 58 && perf.drsScale < maxCap && perf.drsCooldown <= 0) {
+      perf.drsFast++; perf.drsSlow = 0;
+      if (perf.drsFast >= 3) {
+        perf.drsScale = Math.min(maxCap, perf.drsScale + 0.08);
+        const dpr = Math.min(window.devicePixelRatio || 1, perf.drsScale);
+        renderer.setPixelRatio(dpr); renderer.setSize(window.innerWidth, window.innerHeight, false);
+        postfx.setSize(window.innerWidth, window.innerHeight, dpr);
+        perf.drsFast = 0; perf.drsCooldown = 4.0;
+      }
+    } else {
+      perf.drsSlow = 0; perf.drsFast = 0;
+    }
+    if (fps < 42 && perf.activeTier === 'high') {
       perf.slowCount++; perf.fastCount = 0;
-      if (perf.slowCount >= 2) { perf.applyTier('low'); perf.slowCount = 0; }
-    } else if (fps < 44 && perf.activeTier === 'high') {
-      perf.slowCount++; perf.fastCount = 0;
-      if (perf.slowCount >= 2) { perf.applyTier('medium'); perf.slowCount = 0; }
+      if (perf.slowCount >= 2) { perf.drsScale = null; perf.applyTier('medium'); perf.slowCount = 0; }
     } else if (fps > 56 && perf.activeTier === 'medium' && !isMobile) {
       perf.fastCount++; perf.slowCount = 0;
-      if (perf.fastCount >= 3) { perf.applyTier('high'); perf.fastCount = 0; }
+      if (perf.fastCount >= 3) { perf.drsScale = null; perf.applyTier('high'); perf.fastCount = 0; }
     } else {
-      perf.slowCount = 0;
+      perf.slowCount = 0; perf.fastCount = 0;
     }
   },
 };
@@ -120,13 +151,15 @@ function onResize() {
   const w = window.innerWidth, h = window.innerHeight;
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
-  const dprCap = perf.activeTier === 'high' ? (isMobile ? 1.5 : 2.0) : perf.activeTier === 'medium' ? 1.25 : 1.0;
-  const dpr = Math.min(window.devicePixelRatio || 1, dprCap);
+  const dprCap = perf.activeTier === 'high' ? (isMobile ? 1.25 : 1.5) : perf.activeTier === 'medium' ? 1.2 : 1.0;
+  const minCap = isMobile ? 0.75 : 0.80;
+  const effCap = (perf.userMode === 'auto' && perf.drsScale != null) ? Math.min(dprCap, Math.max(minCap, perf.drsScale)) : dprCap;
+  const dpr = Math.min(window.devicePixelRatio || 1, effCap);
   renderer.setPixelRatio(dpr);
   renderer.setSize(w, h, false);
-  composer.setPixelRatio(dpr);
-  composer.setSize(w, h);
-  bloom.setSize(w, h);
+  postfx.setSize(w, h, dpr);
+  if (world && world.track && world.track.setReflectionSize) world.track.setReflectionSize(w * 0.5, h * 0.5);
+  _pauseNeedsFrame = true;
 }
 window.addEventListener('resize', onResize);
 
@@ -193,6 +226,38 @@ class FallbackCamera {
 // ---------------------------------------------------------------------------------------------
 const audio = new AudioEngine();
 const hud = new HUD(uiRoot);
+const mp = new MPClient();
+let mpSendTimer = 0;
+
+if (typeof CanvasRenderingContext2D !== 'undefined' && !CanvasRenderingContext2D.prototype.roundRect) {
+  CanvasRenderingContext2D.prototype.roundRect = function (x, y, w, h) { this.rect(x, y, w, h); }; // older iOS/Android
+}
+let goTimer = 0;
+let wakeLock = null;
+async function keepAwake() { try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {} }
+document.addEventListener('visibilitychange', () => { if (!document.hidden && mp.room) keepAwake(); });
+
+function makeNameTagSprite(text, colorHex) {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 64;
+  const g = c.getContext('2d');
+  g.fillStyle = 'rgba(12, 16, 44, 0.82)';
+  g.beginPath(); g.roundRect(14, 10, 228, 44, 22); g.fill();
+  g.strokeStyle = '#' + (colorHex >>> 0).toString(16).padStart(6, '0');
+  g.lineWidth = 5; g.stroke();
+  g.font = '900 28px "Lilita One", "Arial Black", sans-serif';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillStyle = '#ffffff';
+  g.fillText(String(text || 'Racer').slice(0, 12), 128, 33);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+  sp.scale.set(2.8, 0.7, 1);
+  sp.position.set(0, 2.55, 0);
+  sp.renderOrder = 10;
+  return sp;
+}
+
 const menu = new Menu(uiRoot, {
   onStart: (settings) => {
     if (settings.mode === 'cup') {
@@ -203,15 +268,31 @@ const menu = new Menu(uiRoot, {
       startRace(settings);
     }
   },
+  onMPQuickJoin: (opts) => mp.quickJoin(opts),
+  onMPListRooms: (url) => mp.listRooms(url),
+  onMPCreate: (opts) => mp.createRoom(opts),
+  onMPJoin: (opts) => mp.joinRoom(opts),
+  onMPPick: (idx, name) => mp.pickChar(idx, name),
+  onMPSettings: (s) => mp.updateSettings(s),
+  onMPLeave: () => mp.leave(),
+  onMPStart: () => mp.startRace(),
   onResume: () => resume(),
-  onRestart: () => { menu.hideAll(); startRace(lastSettings); },
-  onQuit: () => { cupState = null; goToTitle(); },
+  onRestart: () => { if (world?.mode === 'multiplayer') return resume(); menu.hideAll(); startRace(lastSettings); },
+  onQuit: () => { cupState = null; if (lastSettings.mode === 'multiplayer') mp.leave(); goToTitle(); },
   onScreen: (s) => {
-    const next = s === 'select' ? 'select' : s === 'tracks' ? 'tracks' : 'title';
+    const next = s === 'select' ? 'select' : s === 'tracks' ? 'tracks' : s === 'mp' ? 'mp' : 'title';
     setState(next);
-    if (next === 'select') syncShowcaseKart(menu.charIndex);
-    else if (next === 'tracks') syncShowcaseKart(menu.charIndex);
+    if (next === 'select' || next === 'tracks') syncShowcaseKart(menu.charIndex);
     else clearShowcase();
+    if (next === 'mp') {
+      const url = menu.mpEl?.querySelector('.mp-url')?.value?.trim();
+      mp.listRooms(url).catch(() => {
+        const listEl = menu.mpEl?.querySelector('.mp-open-list');
+        if (listEl && !listEl.querySelector('.mp-orow')) {
+          listEl.innerHTML = '<div class="mp-open-empty">Could not reach server — tap Create Room or check Server URL</div>';
+        }
+      });
+    }
   },
   onSelectChar: (i) => { if (state === 'select') syncShowcaseKart(i); },
   onMute: () => {
@@ -259,24 +340,59 @@ function syncShowcaseKart(charIdx) {
   model.root.position.y += 0.14;
   model.root.rotation.y = sp.heading + Math.PI;
   w.scene.add(model.root);
-  // Sleek glossy E2 turntable podium under showcase kart
-  const pedGeo = new THREE.CylinderGeometry(2.15, 2.55, 0.18, 40);
-  const pedMat = new THREE.MeshStandardMaterial({ color: 0xf4f7ff, emissive: ch.color, emissiveIntensity: 0.22, roughness: 0.22, metalness: 0.55 });
+  // Sleek satin-brushed studio turntable podium (light enough to read bevels & cast shadows!)
+  const pedGeo = new THREE.CylinderGeometry(2.15, 2.55, 0.18, 48);
+  const pedMat = new THREE.MeshStandardMaterial({ color: 0x3b4458, roughness: 0.52, metalness: 0.28, envMapIntensity: 0.8 });
   const ped = new THREE.Mesh(pedGeo, pedMat);
   ped.position.copy(sp.position);
   ped.position.y += 0.05;
+  ped.castShadow = true;
   ped.receiveShadow = true;
   w.scene.add(ped);
-  showcase = { scene: w.scene, charIdx, model, ped, pedGeo, pedMat, pos: sp.position.clone(), baseHeading: sp.heading, angle: 0 };
+  // Subtle feathered ground contact AO disc flush under the turntable pedestal
+  const pAoGeo = new THREE.PlaneGeometry(7.2, 7.2).rotateX(-Math.PI / 2);
+  const pAoTex = (() => {
+    const c = document.createElement('canvas'); c.width = c.height = 128;
+    const g = c.getContext('2d');
+    const gr = g.createRadialGradient(64, 64, 18, 64, 64, 62);
+    gr.addColorStop(0.0, 'rgba(2,4,10,0.82)'); gr.addColorStop(0.68, 'rgba(2,4,10,0.45)'); gr.addColorStop(1.0, 'rgba(2,4,10,0)');
+    g.fillStyle = gr; g.fillRect(0, 0, 128, 128);
+    const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+  })();
+  const pAoMat = new THREE.MeshBasicMaterial({ map: pAoTex, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1 });
+  const pedAO = new THREE.Mesh(pAoGeo, pAoMat);
+  pedAO.position.copy(sp.position); pedAO.position.y += 0.015;
+  w.scene.add(pedAO);
+  // Subtle thin racer-accent LED rim ring + true rear backlight rim PointLight (behind/above kart — ZERO chin glow!)
+  const ringGeo = new THREE.TorusGeometry(2.26, 0.032, 10, 56).rotateX(Math.PI / 2);
+  const ringMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(ch.color).multiplyScalar(1.2), toneMapped: false });
+  const pedRing = new THREE.Mesh(ringGeo, ringMat);
+  pedRing.position.copy(sp.position);
+  pedRing.position.y += 0.14;
+  w.scene.add(pedRing);
+  const rimLight = new THREE.PointLight(ch.color, ch.id === 'nova' ? 24.0 : 18.0, 10.0, 2);
+  rimLight.position.set(
+    sp.position.x + Math.sin(sp.heading) * 2.2,
+    sp.position.y + 1.75,
+    sp.position.z + Math.cos(sp.heading) * 2.2
+  );
+  w.scene.add(rimLight);
+  showcase = { scene: w.scene, charIdx, model, ped, pedRing, pedAO, rimLight, pedGeo, pedMat, ringGeo, ringMat, pAoGeo, pAoMat, pAoTex, pos: sp.position.clone(), baseHeading: sp.heading, angle: 0 };
+  postfx.resetHistory();
 }
 function clearShowcase() {
   if (!showcase) return;
   try {
     if (world && world.karts) for (const k of world.karts) if (k.object3D) k.object3D.visible = true;
-    showcase.scene.remove(showcase.model.root, showcase.ped);
+    showcase.scene.remove(showcase.model.root, showcase.ped, showcase.pedRing, showcase.pedAO, showcase.rimLight);
     showcase.model.dispose?.();
     showcase.pedGeo.dispose();
     showcase.pedMat.dispose();
+    showcase.ringGeo?.dispose();
+    showcase.ringMat?.dispose();
+    showcase.pAoGeo?.dispose();
+    showcase.pAoMat?.dispose();
+    showcase.pAoTex?.dispose();
   } catch (e) { /* ignore */ }
   showcase = null;
 }
@@ -322,6 +438,7 @@ function showPodium(results) {
   for (const k of w.karts) if (k.object3D) k.object3D.visible = false;
   w.scene.add(grp);
   podium = { scene: w.scene, grp, geos, mats, models, basePos: grp.position.clone(), baseHeading: h };
+  postfx.resetHistory();
   if (w.effects) w.effects.burst('confetti', grp.position);
 }
 function clearPodium() {
@@ -363,42 +480,151 @@ const RACE_STATES = new Set(['intro', 'countdown', 'racing', 'finished']);
 // ---------------------------------------------------------------------------------------------
 function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { const j = (Math.random() * (i + 1)) | 0; [a[i], a[j]] = [a[j], a[i]]; } return a; }
 
-function buildWorld({ mode, characterIndex = 0, difficulty = 'normal', laps = RACE.laps, trackId = TRACKS[0].id }) {
+mp.on('rooms', (list) => menu.renderMPRooms(list));
+mp.on('room', (room) => {
+  menu.renderMPRoom(room, mp.youId);
+  const w = world;
+  if (!room || !w || w.mode !== 'multiplayer') return;
+  for (let i = w.karts.length - 1; i >= 0; i--) { // remove players who left mid-race
+    const k = w.karts[i];
+    if (!k._remote || room.players.some((p) => p.id === k._mpId)) continue;
+    w.karts.splice(i, 1);
+    const j = w.race.standings.indexOf(k);
+    if (j >= 0) w.race.standings.splice(j, 1);
+    safe('dispose.kart', () => { k.object3D?.removeFromParent(); k.dispose?.(); });
+  }
+});
+mp.on('reconnecting', () => hud.toast('RECONNECTING…'));
+mp.on('go', () => { clearTimeout(goTimer); if (world?.mode === 'multiplayer') beginCountdown(); });
+mp.on('resumed', ({ room, waiting }) => {
+  menu.renderMPRoom(room, mp.youId);
+  hud.toast('RECONNECTED');
+  const w = world, inRace = w && w.mode === 'multiplayer';
+  if (room.phase === 'lobby') {
+    if (inRace && !resultsShown && !w.player.finished) toLobby(room);
+  } else if (!inRace && state !== 'loading') startMP(room);
+  if (waiting) mp.ready();
+  const k = world?.player;
+  if (inRace && k?.finished) mp.sendFinish(k.finishTime, k.lapTimes.length ? Math.min(...k.lapTimes) : null);
+});
+mp.on('item', ({ id, item, p, h }) => {
+  const w = world;
+  const k = w?.mode === 'multiplayer' && w.karts.find((x) => x._mpId === id);
+  if (k && p && w.items) safe('items.remote', () => w.items.remoteUse(k, item, p, h));
+});
+bus.on('item:use', ({ kart, item }) => {
+  if (world?.mode !== 'multiplayer' || kart !== world.player) return;
+  mp.sendItem(item,
+    { x: kart.position.x, y: kart.position.y, z: kart.position.z, h: kart.heading, spd: kart.speed || 0, t: kart.trackT },
+    { lookBack: !!kart.input?.lookBack, throwForward: !!kart.input?.throwForward });
+});
+mp.on('error', (msg) => { menu.setMPError(msg); hud.toast(msg); });
+mp.on('status', ({ connected }) => {
+  if (!connected && world && world.mode === 'multiplayer') {
+    hud.toast('DISCONNECTED FROM ROOM');
+    goToTitle();
+  }
+});
+mp.on('start', (msg) => { if (msg.room) startMP(msg.room); });
+function startMP(room) {
+  keepAwake();
+  const me = room.players.find((p) => p.id === mp.youId) || room.players[0];
+  startRace({
+    mode: 'multiplayer',
+    trackId: room.trackId || TRACKS[0].id,
+    laps: room.laps || 3,
+    characterIndex: me ? me.characterIndex : menu.charIndex,
+    mpRoom: room,
+  });
+}
+mp.on('lobby', toLobby);
+function toLobby(room) {
+  if (!room) return;
+  clearPodium(); hud.hide(); hud.hideResults();
+  audio.setGameplayActive(false);
+  buildAttract();
+  menu.showMultiplayer();
+  menu.renderMPRoom(room, mp.youId);
+  setState('mp');
+}
+mp.on('state', ({ id, s }) => {
+  const w = world;
+  if (!w || w.mode !== 'multiplayer' || !s) return;
+  const k = w.karts.find((x) => x._mpId === id);
+  if (k && k._remote) { s.at = performance.now(); k._mpTarget = s; }
+});
+mp.on('finish', ({ id, time: ft, bestLap }) => {
+  const w = world;
+  if (!w || w.mode !== 'multiplayer') return;
+  const k = w.karts.find((x) => x._mpId === id);
+  if (k && !k.finished) {
+    k.finished = true;
+    k.finishTime = ft;
+    if (bestLap && (!k.lapTimes.length || bestLap < Math.min(...k.lapTimes))) k.lapTimes.push(bestLap);
+    w.race._sortPlaces();
+  }
+});
+
+function buildWorld({ mode, characterIndex = 0, difficulty = 'normal', laps = RACE.laps, trackId = TRACKS[0].id, mpRoom = null }) {
   if (!mods.track || !mods.track.createTrack) throw new Error('track.js unavailable');
   if (!mods.kart || !mods.kart.Kart) throw new Error('kart.js unavailable');
   const isTT = mode === 'timetrial';
-  const w = { mode, difficulty, laps, trackId, karts: [], ais: [], playerAI: null, player: null, scene: new THREE.Scene() };
+  const isMP = mode === 'multiplayer' && mpRoom && Array.isArray(mpRoom.players);
+  const w = { mode, difficulty, laps, trackId, karts: [], ais: [], playerAI: null, player: null, scene: new THREE.Scene(), mpRoom };
   w.track = mods.track.createTrack(w.scene, renderer, trackId);
   const isNight = w.track.theme === 'night';
 
-  // roster: attract mode = all 8 in order; time trial = solo player; race/cup = player + 7 AI
-  let chars;
-  if (isTT) chars = [CHARACTERS[characterIndex]];
-  else if (mode === 'race' || mode === 'cup') {
-    const others = shuffle(CHARACTERS.filter((_, i) => i !== characterIndex));
-    chars = [CHARACTERS[characterIndex], ...others];
-  } else chars = CHARACTERS.slice();
-
   const { Kart } = mods.kart;
-  const count = isTT ? 1 : RACE.racers;
-  for (let i = 0; i < count; i++) {
-    const character = chars[i % chars.length];
-    const isPlayer = (mode === 'race' || mode === 'cup' || isTT) && i === 0;
-    const model = makeKartModel(character);
-    if (isNight && model.setHeadlights) model.setHeadlights(true);
-    const kart = new Kart({ scene: w.scene, track: w.track, character, isPlayer, index: i, model });
-    w.karts.push(kart);
-    if (isPlayer) w.player = kart;
-  }
+  const gridOrder = [];
 
-  // grid order: solo player on pole for time trial; otherwise mid-pack
-  const gridOrder = new Array(count);
-  const rest = shuffle(w.karts.filter((k) => k !== w.player));
-  if (w.player) {
-    const slot = isTT ? 0 : (4 + ((Math.random() * 2) | 0));
-    gridOrder[slot] = w.player;
+  if (isMP) {
+    // HUMAN PLAYERS ONLY — zero AI bots!
+    const players = mpRoom.players.slice().sort((a, b) => (a.slot || 0) - (b.slot || 0));
+    players.forEach((p, i) => {
+      const ch = CHARACTERS[p.characterIndex % CHARACTERS.length] || CHARACTERS[0];
+      const isPlayer = p.id === mp.youId;
+      const model = makeKartModel(ch);
+      if (isNight && model.setHeadlights) model.setHeadlights(true);
+      const kart = new Kart({ scene: w.scene, track: w.track, character: { ...ch, name: p.name || ch.name }, isPlayer, index: i, model });
+      kart._mpId = p.id;
+      kart._remote = !isPlayer;
+      kart._mpTarget = null;
+      if (!isPlayer && kart.object3D) {
+        kart.object3D.add(makeNameTagSprite(p.name || ch.name, ch.color));
+      }
+      w.karts.push(kart);
+      gridOrder.push(kart);
+      if (isPlayer) w.player = kart;
+    });
+  } else {
+    // roster: attract mode = all 8 in order; time trial = solo player; race/cup = player + 7 AI
+    let chars;
+    if (isTT) chars = [CHARACTERS[characterIndex]];
+    else if (mode === 'race' || mode === 'cup') {
+      const others = shuffle(CHARACTERS.filter((_, i) => i !== characterIndex));
+      chars = [CHARACTERS[characterIndex], ...others];
+    } else chars = CHARACTERS.slice();
+
+    const count = isTT ? 1 : RACE.racers;
+    for (let i = 0; i < count; i++) {
+      const character = chars[i % chars.length];
+      const isPlayer = (mode === 'race' || mode === 'cup' || isTT) && i === 0;
+      const model = makeKartModel(character);
+      if (isNight && model.setHeadlights) model.setHeadlights(true);
+      const kart = new Kart({ scene: w.scene, track: w.track, character, isPlayer, index: i, model });
+      w.karts.push(kart);
+      if (isPlayer) w.player = kart;
+    }
+
+    // grid order: solo player on pole for time trial; otherwise mid-pack
+    gridOrder.length = count;
+    const rest = shuffle(w.karts.filter((k) => k !== w.player));
+    if (w.player) {
+      const slot = isTT ? 0 : (4 + ((Math.random() * 2) | 0));
+      gridOrder[slot] = w.player;
+    }
+    for (let i = 0; i < gridOrder.length; i++) if (!gridOrder[i]) gridOrder[i] = rest.shift();
   }
-  for (let i = 0; i < gridOrder.length; i++) if (!gridOrder[i]) gridOrder[i] = rest.shift();
 
   w.race = new RaceManager({ track: w.track, karts: w.karts, player: w.player, laps, silent: mode === 'attract' });
   w.race.placeOnGrid(gridOrder);
@@ -409,18 +635,24 @@ function buildWorld({ mode, characterIndex = 0, difficulty = 'normal', laps = RA
     w.player.itemCount = 3;
   }
 
-  const AIClass = (mods.ai && mods.ai.AIDriver) || null;
-  for (const k of w.karts) {
-    if (k === w.player) continue;
-    let ai = null;
-    if (AIClass) ai = safe('ai.ctor', () => new AIClass(k, w.track, { difficulty: mode === 'race' ? difficulty : 'hard' }));
-    w.ais.push(ai || new FallbackAI(k, w.track));
+  // Only spawn AI drivers in non-multiplayer modes!
+  if (!isMP) {
+    const AIClass = (mods.ai && mods.ai.AIDriver) || null;
+    for (const k of w.karts) {
+      if (k === w.player) continue;
+      let ai = null;
+      if (AIClass) ai = safe('ai.ctor', () => new AIClass(k, w.track, { difficulty: mode === 'race' ? difficulty : 'hard' }));
+      w.ais.push(ai || new FallbackAI(k, w.track));
+    }
   }
 
   if (mods.items && mods.items.ItemSystem) w.items = safe('items.ctor', () => new mods.items.ItemSystem({ scene: w.scene, track: w.track, karts: w.karts }));
   if (mods.effects && mods.effects.Effects) {
     w.effects = safe('effects.ctor', () => new mods.effects.Effects(w.scene, camera));
-    if (w.effects) w.effects.qualityScale = perf.activeTier === 'high' ? 1.0 : perf.activeTier === 'medium' ? 0.72 : 0.45;
+    if (w.effects) {
+      w.effects.qualityScale = perf.activeTier === 'high' ? 1.35 : perf.activeTier === 'medium' ? 0.85 : 0.45;
+      if (w.effects.setTheme) w.effects.setTheme(w.track.theme || 'day');
+    }
   }
   if (w.track.setShadowQuality) safe('track.shadowQuality', () => w.track.setShadowQuality(perf.activeTier));
   w.chase = (mods.camera && mods.camera.ChaseCamera && safe('camera.ctor', () => new mods.camera.ChaseCamera(camera))) || new FallbackCamera(camera);
@@ -428,6 +660,7 @@ function buildWorld({ mode, characterIndex = 0, difficulty = 'normal', laps = RA
   if (w.player) safe('camera.snap', () => w.chase.snap(w.player));
 
   renderPass.scene = w.scene;
+  postfx.resetHistory();
   return w;
 }
 
@@ -556,7 +789,13 @@ function startRace(settings) {
     audio.setGameplayActive(true);
     uiRoot.classList.remove('no-world');
     setState('intro');
-    showIntroCard();
+    document.body.classList.toggle('mp-race', mode === 'multiplayer');
+    if (mode === 'multiplayer') {
+      mp.ready(); // countdown starts when every device has loaded
+      clearTimeout(goTimer);
+      goTimer = setTimeout(beginCountdown, 15000);
+    }
+    else showIntroCard();
   }, 40);
 }
 
@@ -577,6 +816,7 @@ function beginCountdown() {
   world.race.startCountdown();
   setState('countdown');
   safe('camera.snap', () => world.chase.snap(world.player));
+  postfx.resetHistory();
 }
 
 function pause() {
@@ -584,7 +824,7 @@ function pause() {
   prevState = state;
   setState('paused');
   menu.showPause();
-  audio.setPaused(true);
+  if (world?.mode !== 'multiplayer') audio.setPaused(true);
 }
 function resume() {
   if (state !== 'paused') return;
@@ -597,11 +837,24 @@ function resume() {
 bus.on('race:go', () => {
   if (state === 'countdown' || (state === 'paused' && prevState === 'countdown')) {
     if (state === 'paused') prevState = 'racing'; else setState('racing');
-    audio.playMusic('race');
+    const th = (world && world.track && world.track.theme) || 'day';
+    audio.playMusic(th === 'night' ? 'race_night' : th === 'sunset' ? 'race_sunset' : 'race_day');
   }
 });
+// Unified gamepad + phone haptic feedback & live touch-control settings
+bus.on('ui:touchCfg', (cfg) => hud.setTouchConfig(cfg));
+bus.on('kart:boost', (d) => { if (d?.kart?.isPlayer) input?.rumble?.(0.45, 0.75, 130); });
+bus.on('kart:miniTurbo', (d) => { if (d?.kart?.isPlayer) input?.rumble?.(0.35 + (d.level || 1) * 0.14, 0.55, 95); });
+bus.on('kart:hit', (d) => { if (d?.kart?.isPlayer) input?.rumble?.(0.9, 0.65, 190); });
+bus.on('kart:wallBump', (d) => { if (d?.kart?.isPlayer) input?.rumble?.(0.55 * (d.intensity ?? 0.6), 0.35, 80); });
+bus.on('item:pickup', (d) => { if (d?.kart?.isPlayer) input?.rumble?.(0.2, 0.45, 45); });
 bus.on('race:finish', (d) => {
   if (!world || !d || !d.kart || !d.kart.isPlayer) return;
+  if (world.mode === 'multiplayer') {
+    const best = d.kart.lapTimes && d.kart.lapTimes.length ? Math.min(...d.kart.lapTimes) : null;
+    mp.sendFinish(d.kart.finishTime, best);
+  }
+  if (state === 'paused') menu.hideAll();
   setState('finished');
   finishSlowMo = 1.2; // crisp celebratory slow-motion moment crossing the finish line!
   // hand the player's kart to an AI so it keeps cruising during the finish camera
@@ -666,8 +919,14 @@ bus.on('race:end', (d) => {
       newBestLap: rec.newBestLap,
       newBestTotal: rec.newBestTotal,
       onNextTrack,
-      onRestart: () => startRace(lastSettings),
+      onRestart: () => {
+        if (mode === 'multiplayer') {
+          if (mp.isHost) mp.returnToLobby();
+          else { menu.showMultiplayer(); setState('mp'); menu.renderMPRoom(mp.room, mp.youId); }
+        } else startRace(lastSettings);
+      },
       onChangeRacer: () => {
+        if (mode === 'multiplayer') mp.leave();
         clearPodium();
         hud.hide(); hud.hideResults();
         audio.setGameplayActive(false);
@@ -676,7 +935,7 @@ bus.on('race:end', (d) => {
         setState('select');
         syncShowcaseKart(menu.charIndex);
       },
-      onMenu: () => { cupState = null; goToTitle(); },
+      onMenu: () => { if (mode === 'multiplayer') mp.leave(); cupState = null; goToTitle(); },
     });
   }, 240);
 });
@@ -702,7 +961,7 @@ window.addEventListener('keydown', (e) => {
   if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code) && state !== 'boot') e.preventDefault();
 });
 canvas.addEventListener('click', () => { if (state === 'intro') beginCountdown(); });
-document.addEventListener('visibilitychange', () => { if (document.hidden && (state === 'racing' || state === 'countdown')) pause(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && world?.mode !== 'multiplayer' && (state === 'racing' || state === 'countdown')) pause(); });
 
 // ---------------------------------------------------------------------------------------------
 // Attract-mode camera (title / select): cinematic orbit around a kart, or around the track centre
@@ -802,7 +1061,7 @@ const debug = { autopilot: false };
 function simulate(w, dt) {
   time += dt;
   w.ctx.time = time;
-  const racing = w.mode === 'race' || w.mode === 'cup' || w.mode === 'timetrial';
+  const racing = w.mode === 'race' || w.mode === 'cup' || w.mode === 'timetrial' || w.mode === 'multiplayer';
   const player = w.player;
 
   // Record & replay Time Trial Ghost Kart!
@@ -834,7 +1093,7 @@ function simulate(w, dt) {
     }
     if ((player.finished || debug.autopilot) && w.playerAI) {
       safe('ai.player', () => w.playerAI.update(dt, w.ctx));
-    } else if (player.controlsLocked) {
+    } else if (player.controlsLocked || state === 'paused') {
       player.input = { ...NEUTRAL };
     } else {
       player.input = raw || { ...NEUTRAL };
@@ -846,7 +1105,56 @@ function simulate(w, dt) {
     try { ai.update(dt, w.ctx); } catch (e) { report('ai.update', e); }
   }
   for (let i = 0; i < w.karts.length; i++) {
-    try { w.karts[i].update(dt); } catch (e) { report('kart.update', e); }
+    const k = w.karts[i];
+    if (k._remote) {
+      // Smoothly interpolate remote human player kart from WebSocket snapshots!
+      const s = k._mpTarget;
+      if (s) {
+        const a = 1 - Math.exp(-dt * 14);
+        const lead = Math.min(0.25, (performance.now() - s.at) / 1000 + 0.05);
+        const tx = s.x + Math.sin(s.h) * (s.spd || 0) * lead, tz = s.z + Math.cos(s.h) * (s.spd || 0) * lead;
+        if (Math.hypot(tx - k.position.x, tz - k.position.z) > 15) { k.position.x = tx; k.position.z = tz; }
+        k.position.x += (tx - k.position.x) * a;
+        k.position.y += (s.y - k.position.y) * a;
+        k.position.z += (tz - k.position.z) * a;
+        k.object3D?.position.copy(k.position);
+        if (k.object3D) k.object3D.rotation.y = k.heading;
+        k.starTimer = s.st || 0;
+        if (!!s.shr !== !!k._shr) { k._shr = !!s.shr; k.model?.setShrunk?.(k._shr ? 0.6 : 1); }
+        let dh = s.h - k.heading;
+        dh = Math.atan2(Math.sin(dh), Math.cos(dh));
+        k.heading += dh * a;
+        k.speed = s.spd || 0;
+        k.steerSmoothed = s.str || 0;
+        k.drifting = !!s.drf;
+        k.driftLevel = s.dl || 0;
+        k.boostTimer = s.bst || 0;
+        k.lap = s.lap || k.lap;
+        if (s.fin && !k.finished) { k.finished = true; k.finishTime = s.ft; }
+        try { k.trackT = w.track.getSurfaceInfo(k.position, k.trackT).t; } catch {}
+      }
+      if (k.model && k.model.animate) {
+        k.model.animate({ dt, speed: k.speed || 0, steer: k.steerSmoothed || 0, drifting: !!k.drifting, driftDir: 1, boosting: (k.boostTimer || 0) > 0, time });
+      }
+      continue;
+    }
+    try { k.update(dt); } catch (e) { report('kart.update', e); }
+  }
+  // Broadcast local player state at 20Hz during online multiplayer race!
+  if (w.mode === 'multiplayer' && player && state !== 'loading' && state !== 'boot') {
+    mpSendTimer += dt;
+    if (mpSendTimer >= 0.05) {
+      mpSendTimer = 0;
+      const r2 = (v) => Math.round(v * 100) / 100;
+      mp.sendState({
+        x: r2(player.position.x), y: r2(player.position.y), z: r2(player.position.z),
+        h: r2(player.heading), spd: r2(player.speed || 0), str: r2(player.steerSmoothed || 0),
+        drf: player.drifting ? 1 : 0, dl: player.driftLevel || 0,
+        bst: r2(player.boostTimer || 0), lap: player.lap || 1,
+        st: r2(player.starTimer || 0), shr: player.shrinkTimer > 0 ? 1 : 0,
+        fin: player.finished ? 1 : 0, ft: player.finishTime ? r2(player.finishTime) : null,
+      });
+    }
   }
   if (mods.kart && mods.kart.resolveKartCollisions) safe('resolveKartCollisions', () => mods.kart.resolveKartCollisions(w.karts));
   if (w.items) safe('items.update', () => w.items.update(dt, time));
@@ -878,8 +1186,15 @@ function frame() {
 
   const w = world;
   if (w) {
-    const running = state !== 'paused' && state !== 'loading' && state !== 'boot';
-    if (running) simulate(w, dt);
+    const online = w.mode === 'multiplayer'; // online races never pause
+    const running = (online || state !== 'paused') && state !== 'loading' && state !== 'boot';
+    if (running && online) {
+      // real-time fixed steps (capped at 4 catch-up steps so mobile spikes never spiral!)
+      let steps = 0;
+      for (let left = Math.min(rawDt, 0.25); left > 0.001 && steps < 4; left -= 1 / 60, steps++) {
+        simulate(w, Math.min(left, 1 / 60));
+      }
+    } else if (running) simulate(w, dt);
 
     // Animate 3D Winner Podium celebrating in upper half of screen above the Results card!
     if (podium) {
@@ -890,8 +1205,8 @@ function frame() {
       const dist = portrait ? 13.5 : 9.4;
       camera.position.set(bp.x - Math.sin(h) * dist + Math.sin(time * 0.4) * 1.4, bp.y + 3.1, bp.z - Math.cos(h) * dist);
       camera.lookAt(bp.x, bp.y + 0.1, bp.z);
-    } else if ((w.mode === 'race' || w.mode === 'cup' || w.mode === 'timetrial') && w.player) {
-      if (state !== 'paused') {
+    } else if ((w.mode === 'race' || w.mode === 'cup' || w.mode === 'timetrial' || w.mode === 'multiplayer') && w.player) {
+      if (state !== 'paused' || w.mode === 'multiplayer') {
         const mode = state === 'intro' ? 'intro' : state === 'countdown' ? 'countdown' : state === 'finished' ? 'finish' : 'race';
         const lookBack = !!(state === 'racing' && playerInput && playerInput.lookBack);
         safe('camera.update', () => w.chase.update(dt, w.player, { lookBack, mode }));
@@ -906,23 +1221,71 @@ function frame() {
     safe('audio.update', () => audio.update(dt, { camera }));
   }
 
-  // Subtle CSS sun lens flare when facing the golden sun (zero extra GPU pass!)
-  if (w && w.track && w.track.sunDir && state === 'racing') {
+  // Subtle CSS sun lens flare + screen-space VOLUMETRIC GOD-RAYS projecting actual sun/moon direction!
+  let _sunX = 0.5, _sunY = 0.72, _godRay = 0, _rayCol = 0xffe6b8;
+  if (w && w.track && w.track.sunDir) {
     const _fwd = _flareFwd.set(0, 0, -1).applyQuaternion(camera.quaternion);
     const dot = _fwd.dot(w.track.sunDir);
-    if (dot > 0.45) {
+    if (dot > 0.08) {
       const _sp = _flarePos.copy(camera.position).addScaledVector(w.track.sunDir, 500).project(camera);
-      hud.setSunFlare((_sp.x * 0.5 + 0.5), (-_sp.y * 0.5 + 0.5), Math.pow((dot - 0.45) / 0.55, 1.5) * 0.55);
-    } else hud.setSunFlare(0.5, 0.2, 0);
+      _sunX = _sp.x * 0.5 + 0.5;
+      _sunY = _sp.y * 0.5 + 0.5;
+      _godRay = Math.pow(Math.max(0, (dot - 0.08) / 0.92), 1.65) * (w.track.theme === 'night' ? 0.28 : w.track.theme === 'sunset' ? 0.95 : 0.52);
+      _rayCol = w.track.theme === 'night' ? 0xaaddff : w.track.theme === 'sunset' ? 0xffae45 : 0xffe49c;
+      if ((state === 'racing' || state === 'countdown') && dot > 0.42) {
+        hud.setSunFlare(_sunX, 1.0 - _sunY, Math.pow((dot - 0.42) / 0.58, 1.55) * (w.track.theme === 'sunset' ? 0.42 : 0.28));
+      } else hud.setSunFlare(0.5, 0.2, 0);
+    } else {
+      hud.setSunFlare(0.5, 0.2, 0);
+    }
   } else {
     hud.setSunFlare(0.5, 0.2, 0);
   }
 
+  // Track rolling FPS & feed AAA HDR post-processing pipeline
+  if (rawDt > 0 && rawDt < 0.5) {
+    window.__fps = window.__fps ? window.__fps * 0.9 + (1 / rawDt) * 0.1 : 1 / rawDt;
+  }
+  const boostOn = !!(w && w.player && (w.player.boostTimer > 0 || w.player.starTimer > 0));
+  _boostSmooth += ((boostOn ? 1 : 0) - _boostSmooth) * Math.min(1, baseDt * 8);
+  const spdFrac = w && w.player ? Math.min(1.3, Math.abs(w.player.speed || 0) / 48) : 0;
+  const theme = (w && w.track && w.track.theme) || 'day';
+  const lookBackNow = !!(state === 'racing' && playerInput && playerInput.lookBack);
+  if (lookBackNow !== _prevLookBack) { _prevLookBack = lookBackNow; postfx.resetHistory(); }
+  const exposure = theme === 'night' ? 1.00 : theme === 'sunset' ? 1.02 : 0.98;
+  const allowMotionBlur = state === 'racing' && !lookBackNow;
+  let _heroX = 0.5, _heroY = 0.36;
+  if (w && w.player && allowMotionBlur) {
+    const hp = _flarePos.copy(w.player.position); hp.y += 0.9;
+    hp.project(camera);
+    _heroX = Math.max(0.1, Math.min(0.9, hp.x * 0.5 + 0.5));
+    _heroY = Math.max(0.1, Math.min(0.85, hp.y * 0.5 + 0.5));
+  }
+
+  // Skip redundant full HDR postFX passes while cleanly paused offline (render once on entry or resize!)
+  const pausedOffline = state === 'paused' && (!w || w.mode !== 'multiplayer');
+  if (pausedOffline && !_pauseNeedsFrame) return;
+  _pauseNeedsFrame = pausedOffline ? false : true;
+
   try {
-    if (perf.useComposer) composer.render(dt);
-    else renderer.render(w ? w.scene : fallbackScene, camera);
+    if (w && w.track && w.track.updateReflections && perf.activeTier !== 'low') {
+      w.track.updateReflections(w.scene, camera, w.player);
+    }
+    if (perf.useComposer) {
+      postfx.renderFrame({
+        dt, time, boostAmt: _boostSmooth, speedFrac: spdFrac, allowMotionBlur,
+        sunScreenX: _sunX, sunScreenY: _sunY, heroScreenX: _heroX, heroScreenY: _heroY,
+        godRay: _godRay, rayColorHex: _rayCol,
+        exposure, theme,
+      });
+    } else {
+      renderer.render(w ? w.scene : fallbackScene, camera);
+    }
   } catch (e) { report('render', e); }
 }
+let _boostSmooth = 0;
+let _prevLookBack = false;
+let _pauseNeedsFrame = true;
 const _flareFwd = new THREE.Vector3();
 const _flarePos = new THREE.Vector3();
 
@@ -932,9 +1295,12 @@ const _flarePos = new THREE.Vector3();
 async function boot() {
   document.body.dataset.state = 'boot';
   perf.applyTier(isMobile ? 'medium' : 'high');
-  menu.showLoading('LOADING');
+  menu.showLoading('LOADING HD ASSETS');
   requestAnimationFrame(frame);
   await loadModules();
+  await preloadCC0Assets(renderer, (pct) => {
+    try { menu.showLoading(`LOADING HD ASSETS ${Math.round(pct * 100)}%`); } catch {}
+  });
   if (mods.input && mods.input.InputController) input = safe('input.ctor', () => new mods.input.InputController());
   hud.setActions({
     input,
@@ -956,6 +1322,22 @@ async function boot() {
   menu.showTitle();
   setState('title');
   audio.playMusic('menu');
+  // Direct Invite Link (?room=ABCD): auto-open Multiplayer and join straight into the room!
+  try {
+    const inviteCode = (new URLSearchParams(location.search).get('room') || '').trim().toUpperCase();
+    if (/^[A-Z0-9]{3,6}$/.test(inviteCode)) {
+      let name = 'Racer';
+      try { name = localStorage.getItem('e2-mp-name') || 'Racer'; } catch {}
+      menu.showMultiplayer();
+      setState('mp');
+      const codeIn = menu.mpEl?.querySelector('.mp-code-in');
+      if (codeIn) codeIn.value = inviteCode;
+      menu.setMPStatus(`Joining room ${inviteCode}...`);
+      const url = menu.mpEl?.querySelector('.mp-url')?.value?.trim();
+      mp.joinRoom({ code: inviteCode, name, characterIndex: menu.charIndex, url })
+        .catch((e) => menu.setMPError(e.message || `Could not join room ${inviteCode}`));
+    }
+  } catch {}
 }
 boot();
 
@@ -966,7 +1348,7 @@ window.__game = {
   get state() { return state; },
   get world() { return world; },
   get mods() { return mods; },
-  audio, hud, menu, renderer, camera, bus,
+  audio, hud, menu, mp, renderer, camera, bus,
   startRace: (s = {}) => startRace({ ...lastSettings, ...s }),
   goToTitle,
   showPodium: (res) => showPodium(res),

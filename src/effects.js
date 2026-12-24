@@ -110,8 +110,6 @@ const POINT_FRAG = /* glsl */`
     a *= vColor.a;
     if (a < 0.004) discard;
     gl_FragColor = vec4(vColor.rgb, a);
-    #include <tonemapping_fragment>
-    #include <colorspace_fragment>
   }
 `;
 
@@ -121,6 +119,7 @@ class PointPool {
     this.cursor = 0;
     this.fadeIn = fadeIn;
     this.alive = 0;
+    this._shapeDirty = false;
     this.pos = new Float32Array(count * 3);
     this.col = new Float32Array(count * 4);
     this.size = new Float32Array(count);
@@ -184,6 +183,7 @@ class PointPool {
     this.grav[i] = grav;
     this.drag[i] = drag;
     this.shape[i] = shape;
+    this._shapeDirty = true;
     this.spin[i] = spin;
     this.rot[i] = Math.random() * Math.PI * 2;
     this.size[i] = s0;
@@ -221,7 +221,7 @@ class PointPool {
     this.aCol.needsUpdate = true;
     this.aSize.needsUpdate = true;
     this.aRot.needsUpdate = true;
-    this.aShape.needsUpdate = true;
+    if (this._shapeDirty) { this.aShape.needsUpdate = true; this._shapeDirty = false; }
   }
 
   clear() { this.life.fill(0); this.size.fill(0); this.alive = 1; }
@@ -237,6 +237,7 @@ class ChunkPool {
     this.n = count;
     this.cursor = 0;
     this.alive = 0;
+    this._shapeDirty = false;
     this.geometry = new THREE.BoxGeometry(1, 1, 1);
     this.material = new THREE.MeshStandardMaterial({ roughness: 0.45, metalness: 0.05, emissive: 0x222222 });
     this.mesh = new THREE.InstancedMesh(this.geometry, this.material, count);
@@ -323,6 +324,7 @@ class ChunkPool {
     for (let i = 0; i < this.n; i++) this.mesh.setMatrixAt(i, _m);
     this.mesh.instanceMatrix.needsUpdate = true;
     this.alive = 0;
+    this._shapeDirty = false;
   }
 
   dispose() { this.geometry.dispose(); this.material.dispose(); this.mesh.dispose?.(); }
@@ -365,8 +367,6 @@ const FIRE_FRAG = /* glsl */`
     float edge = smoothstep(0.0, 0.55, 1.0 - fres);
     float a = uOpacity * pow(1.0 - uLife, 0.8) * edge;
     gl_FragColor = vec4(col * 1.15, a);
-    #include <tonemapping_fragment>
-    #include <colorspace_fragment>
   }
 `;
 const RING_VERT = /* glsl */`
@@ -380,13 +380,10 @@ const RING_FRAG = /* glsl */`
   varying vec2 vUv;
   void main() {
     float d = length(vUv - 0.5) * 2.0;
-    float ring = smoothstep(1.0 - uThick, 1.0 - uThick * 0.35, d) * (1.0 - smoothstep(0.93, 1.0, d));
-    float inner = (1.0 - smoothstep(0.0, 1.0 - uThick, d)) * 0.12;
-    float a = (ring + inner) * uOpacity;
+    float ring = smoothstep(1.0 - uThick, 1.0 - uThick * 0.3, d) * (1.0 - smoothstep(0.92, 1.0, d));
+    float a = ring * uOpacity * 0.55;
     if (a < 0.004) discard;
     gl_FragColor = vec4(uColor, a);
-    #include <tonemapping_fragment>
-    #include <colorspace_fragment>
   }
 `;
 const STREAK_VERT = /* glsl */`
@@ -400,14 +397,13 @@ const STREAK_FRAG = /* glsl */`
   void main() {
     if (vAlpha < 0.004) discard;
     gl_FragColor = vec4(uColor, vAlpha);
-    #include <colorspace_fragment>
   }
 `;
 
 // ---------------------------------------------------------------------------------------------
 // Effects
 // ---------------------------------------------------------------------------------------------
-const SKID_MAX = 420;
+const SKID_MAX = 960;
 const MOTE_COUNT = 75;
 
 export class Effects {
@@ -523,10 +519,29 @@ export class Effects {
     // per-kart emitter state
     this.kartState = new Map();
 
-    // ---- Tyre skid marks (instanced flat quads on asphalt during drifts!)
-    this.skidGeo = new THREE.PlaneGeometry(0.36, 1.05).rotateX(-Math.PI / 2);
+    // ---- Feathered soft-edge tyre skid marks (zero opaque black duct-tape rectangles!)
+    const skidTex = (() => {
+      const sc = document.createElement('canvas'); sc.width = 64; sc.height = 128;
+      const sg = sc.getContext('2d');
+      const gx = sg.createLinearGradient(0, 0, 64, 0);
+      gx.addColorStop(0.0, 'rgba(255,255,255,0)');
+      gx.addColorStop(0.28, 'rgba(255,255,255,0.85)');
+      gx.addColorStop(0.72, 'rgba(255,255,255,0.85)');
+      gx.addColorStop(1.0, 'rgba(255,255,255,0)');
+      sg.fillStyle = gx; sg.fillRect(0, 0, 64, 128);
+      sg.globalCompositeOperation = 'destination-in';
+      const gy = sg.createLinearGradient(0, 0, 0, 128);
+      gy.addColorStop(0.0, 'rgba(255,255,255,0)');
+      gy.addColorStop(0.22, 'rgba(255,255,255,1)');
+      gy.addColorStop(0.78, 'rgba(255,255,255,1)');
+      gy.addColorStop(1.0, 'rgba(255,255,255,0)');
+      sg.fillStyle = gy; sg.fillRect(0, 0, 64, 128);
+      return new THREE.CanvasTexture(sc);
+    })();
+    this.skidTex = skidTex;
+    this.skidGeo = new THREE.PlaneGeometry(0.38, 1.95).rotateX(-Math.PI / 2);
     this.skidMat = new THREE.MeshBasicMaterial({
-      color: 0x0e1017, transparent: true, opacity: 0.48, depthWrite: false,
+      map: skidTex, color: 0x0a0c14, transparent: true, opacity: 0.38, depthWrite: false,
       polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2,
     });
     this.skidMesh = new THREE.InstancedMesh(this.skidGeo, this.skidMat, SKID_MAX);
@@ -627,6 +642,40 @@ export class Effects {
     });
   }
 
+  // ------------------------------------------------------------------ track-matched dust, sparks & skids!
+  setTheme(theme = 'day') {
+    this.theme = theme || 'day';
+    const C = this.C;
+    if (theme === 'night') {
+      // Starvard Night: electric indigo mist + vivid purple/magenta/cyan drift sparks!
+      C.dust.setHex(0x6e78d4); C.dustEnd.setHex(0x3a3e78);
+      C.grass1.setHex(0x4f78d8); C.grass2.setHex(0x9b4dff); C.dirt.setHex(0x322854);
+      C.smokeLight.setHex(0xb8c0ec); C.smokeGrey.setHex(0x6c72a8);
+      this.driftCols = [0xffffff, 0xb44cff, 0xff4fd8, 0x00f0ff].map((h) => new THREE.Color(h));
+      this.driftHot = [0xffffff, 0xe8baff, 0xffa8ec, 0xa8fbff].map((h) => new THREE.Color(h));
+      this.skidMat.color.setHex(0x060712); this.skidMat.opacity = 0.38;
+      this.moteMat.color.setHex(0xa8c8ff); this.moteMat.opacity = 0.28;
+    } else if (theme === 'sunset') {
+      // E2 City Sunset: warm coral-terracotta harbor dust!
+      C.dust.setHex(0xdc9a72); C.dustEnd.setHex(0x9c6244);
+      C.grass1.setHex(0x6c883c); C.grass2.setHex(0x4a642c); C.dirt.setHex(0x7c4830);
+      C.smokeLight.setHex(0xf2e0d4); C.smokeGrey.setHex(0xb89688);
+      this.driftCols = DRIFT_COLORS.map((h) => new THREE.Color(h));
+      this.driftHot = DRIFT_COLORS_HOT.map((h) => new THREE.Color(h));
+      this.skidMat.color.setHex(0x160e12); this.skidMat.opacity = 0.34;
+      this.moteMat.color.setHex(0xffd2a0); this.moteMat.opacity = 0.16;
+    } else {
+      // Palm Cove Day: olive-brown natural turf dust (matches green grass & dry shoulder soil!)
+      C.dust.setHex(0x8d8952); C.dustEnd.setHex(0xaba072);
+      C.grass1.setHex(0x5dbb3a); C.grass2.setHex(0x3d8f25); C.dirt.setHex(0x7e6d45);
+      C.smokeLight.setHex(0xeeeeee); C.smokeGrey.setHex(0xb4b4b4);
+      this.driftCols = DRIFT_COLORS.map((h) => new THREE.Color(h));
+      this.driftHot = DRIFT_COLORS_HOT.map((h) => new THREE.Color(h));
+      this.skidMat.color.setHex(0x10131c); this.skidMat.opacity = 0.34;
+      this.moteMat.color.setHex(0xfff3c4); this.moteMat.opacity = 0.0;
+    }
+  }
+
   // ------------------------------------------------------------------ helpers
   _state(kart) {
     let s = this.kartState.get(kart);
@@ -681,7 +730,8 @@ export class Effects {
   }
 
   _updateMotes(dt) {
-    if (!this.camera) return;
+    if (!this.camera || this.moteMat.opacity <= 0.001) { this.motePoints.visible = false; return; }
+    this.motePoints.visible = true;
     const cp = this.camera.position;
     const mp = this.motePos;
     const t = this.time;
@@ -727,7 +777,7 @@ export class Effects {
       const lvl = Math.max(0, Math.min(3, finite(k.driftLevel) | 0));
       const dir = finite(k.driftDir, 1);
       if (absSpeed > 6 && k.surface !== 'offroad') {
-        st.skid += dt * (absSpeed * 0.9);
+        st.skid += dt * (absSpeed * 1.9);
         if (st.skid >= 1) {
           st.skid = 0;
           const hYaw = finite(k.heading, 0) - dir * 0.3;
@@ -743,20 +793,22 @@ export class Effects {
         while (st.spark >= 1) {
           st.spark -= 1;
           const left = Math.random() < 0.5;
-          this._anchor(k, left ? 'wheelRL' : 'wheelRR', left ? 0.78 : -0.78, 0.18, -0.85, _v);
-          const out = (left ? 1 : -1) * rand(1, 4);
-          const back = rand(3, 9);
-          add.spawn(_v.x, _v.y, _v.z,
-            vx * 0.6 - fwd.x * back - _right.x * out, rand(3, 8), vz * 0.6 - fwd.z * back - _right.z * out,
-            rand(0.2, 0.42), rand(0.5, 0.85) * scale, 0.08, hot, col, 1, 26, 1.5, Math.random() < 0.3 ? 1 : 0);
+          this._anchor(k, left ? 'wheelRL' : 'wheelRR', left ? 0.78 : -0.78, 0.36, -0.85, _v);
+          const spSize = rand(0.22, 0.38) * scale;
+          const out = (left ? 1 : -1) * rand(1.4, 4.4);
+          const back = rand(3.5, 9.5);
+          add.spawn(_v.x, Math.max(k.position.y + spSize * 0.55, _v.y), _v.z,
+            vx * 0.6 - fwd.x * back - _right.x * out, rand(3.2, 8.2), vz * 0.6 - fwd.z * back - _right.z * out,
+            rand(0.18, 0.38), spSize, 0.04, hot, col, 1, 24, 1.5, Math.random() < 0.85 ? 1 : 0, rand(-5, 5));
         }
-        // hot glow at the wheels (flickering)
-        st.puff += dt * 30 * q;
+        // subtle tight wheel glow (zero cotton-ball blobs!)
+        st.puff += dt * 16 * q;
         while (st.puff >= 1) {
           st.puff -= 1;
           for (let w = 0; w < 2; w++) {
-            this._anchor(k, w ? 'wheelRL' : 'wheelRR', w ? 0.78 : -0.78, 0.25, -0.85, _v);
-            add.spawn(_v.x, _v.y, _v.z, vx, vy + 1, vz, 0.1, (1.3 + lvl * 0.35) * scale, 0.6 * scale, hot, col, 0.9, 0, 0, 0);
+            this._anchor(k, w ? 'wheelRL' : 'wheelRR', w ? 0.78 : -0.78, 0.34, -0.85, _v);
+            const gSz = (0.28 + lvl * 0.06) * scale;
+            add.spawn(_v.x, Math.max(k.position.y + gSz * 0.55, _v.y), _v.z, vx, vy + 0.5, vz, 0.08, gSz, 0.14 * scale, hot, col, 0.22, 0, 0, 0);
           }
         }
         st.smoke += dt * 10 * q;
@@ -779,8 +831,8 @@ export class Effects {
       const tLvl = st.turboLevel || 0;
       const fCore = tLvl > 0 ? this.driftHot[tLvl] : C.flameCore;
       const fEnd = tLvl > 0 ? this.driftCols[tLvl] : C.flameEnd;
-      st.flame += dt * (big ? 115 : 85) * q;
-      const sz = (big ? 1.32 : (0.9 + tLvl * 0.14)) * scale;
+      st.flame += dt * (big ? 48 : 36) * q;
+      const sz = (big ? 0.88 : (0.62 + tLvl * 0.12)) * scale;
       while (st.flame >= 1) {
         st.flame -= 1;
         for (let e = 0; e < 2; e++) {
@@ -788,11 +840,11 @@ export class Effects {
           _v.addScaledVector(fwd, -0.35);
           const back = rand(5, 11);
           add.spawn(_v.x, _v.y, _v.z,
-            vx - fwd.x * back + rand(-0.7, 0.7), vy + rand(0.3, 1.6), vz - fwd.z * back + rand(-0.7, 0.7),
-            rand(0.12, 0.24), sz * rand(0.9, 1.35), sz * 0.3, fCore, fEnd, 0.85, -3, 0, 0);
-          if ((big || tLvl >= 2) && Math.random() < 0.38) {
+            vx - fwd.x * back + rand(-0.5, 0.5), vy + rand(0.15, 0.9), vz - fwd.z * back + rand(-0.5, 0.5),
+            rand(0.09, 0.16), sz * rand(0.75, 1.05), sz * 0.2, fCore, fEnd, 0.56, -3, 0, 0);
+          if ((big || tLvl >= 2) && Math.random() < 0.25) {
             add.spawn(_v.x, _v.y, _v.z, vx * 0.9 - fwd.x * 3, vy * 0.9, vz * 0.9 - fwd.z * 3,
-              0.1, sz * 1.5, sz * 0.7, tLvl > 0 ? fCore : C.flameBlue, fEnd, 0.4, 0, 0, 0);
+              0.08, sz * 1.1, sz * 0.45, tLvl > 0 ? fCore : C.flameBlue, fEnd, 0.28, 0, 0, 0);
           }
         }
       }
@@ -813,6 +865,27 @@ export class Effects {
       }
     }
     if (st.boostKick > 0) st.boostKick -= dt;
+
+    // ---- wet rain tire spray plumes & droplets on Starvard Night!
+    if (this.theme === 'night' && absSpeed > 6 && !airborne && k.surface !== 'offroad') {
+      const rate = Math.min(1, absSpeed / 42);
+      st.spray = (st.spray || 0) + dt * 26 * rate * q;
+      while (st.spray >= 1) {
+        st.spray -= 1;
+        for (let w = 0; w < 2; w++) {
+          this._anchor(k, w ? 'wheelRL' : 'wheelRR', w ? 0.72 : -0.72, 0.14, -0.82, _v);
+          const colA = w ? C.water : C.smokeLight;
+          smoke.spawn(_v.x, _v.y, _v.z,
+            vx * 0.25 - fwd.x * rand(2.5, 6.5) + rand(-0.6, 0.6), rand(0.9, 2.6), vz * 0.25 - fwd.z * rand(2.5, 6.5) + rand(-0.6, 0.6),
+            rand(0.28, 0.48), 0.34 * scale, rand(1.15, 1.75) * scale, colA, C.waterEnd, 0.30 * rate, 1.2, 2.4, 0, rand(-1, 1));
+          if (Math.random() < 0.55) {
+            add.spawn(_v.x, _v.y + 0.1, _v.z,
+              vx * 0.3 - fwd.x * rand(3.5, 8) + rand(-1, 1), rand(1.6, 4.2), vz * 0.3 - fwd.z * rand(3.5, 8) + rand(-1, 1),
+              rand(0.18, 0.30), 0.12 * scale, 0.03, C.water, C.waterEnd, 0.55 * rate, 18, 1.0, 0);
+          }
+        }
+      }
+    }
 
     // ---- offroad dust & grass flecks
     if (k.surface === 'offroad' && absSpeed > 4 && !airborne) {
@@ -835,7 +908,7 @@ export class Effects {
         const s = rand(0.08, 0.16);
         this.chunks.spawn(_v.x, _v.y, _v.z,
           vx * 0.3 - fwd.x * rand(2, 6) + rand(-2, 2), rand(4, 8), vz * 0.3 - fwd.z * rand(2, 6) + rand(-2, 2),
-          rand(0.5, 0.8), s, s * 0.4, s * 1.6, col, 26, 0.5, _v.y - 0.3);
+          rand(0.5, 0.8), s * 0.5, s * 0.18, s * 2.4, col, 26, 0.5, _v.y - 0.3);
       }
     }
 
@@ -880,8 +953,8 @@ export class Effects {
 
   _burstItemBox(p) {
     const C = this.C;
-    // bright flash
-    this.add.spawn(p.x, p.y, p.z, 0, 0, 0, 0.22, 3.5, 6, C.white, C.white, 0.9, 0, 0, 0);
+    // crisp restrained pickup sparkle flash (never washes out kart silhouette!)
+    this.add.spawn(p.x, p.y, p.z, 0, 0, 0, 0.16, 1.3, 2.5, C.white, C.white, 0.34, 0, 0, 0);
     for (let i = 0; i < 22; i++) {
       const col = this.rainbow[i % this.rainbow.length];
       const a = Math.random() * Math.PI * 2, e = rand(-0.3, 1);
@@ -1044,18 +1117,22 @@ export class Effects {
     const lvl = Math.max(1, Math.min(3, finite(opts.level, 1) | 0));
     const col = this.driftCols[lvl], hot = this.driftHot[lvl];
     if (k) {
+      let slot = p;
       this._kartForward(k, _fwd);
-      _v.copy(k.position).addScaledVector(_fwd, -1.3); _v.y += 0.6;
-      this._ring(_v, 0, k, 0.3, 1.5 + lvl * 0.3, 0.28, col, 0.9, 'kart', 0.3);
+      _v.copy(k.position).addScaledVector(_fwd, -0.8);
+      // Flat ground-aligned shockwave = ZERO horizontal knife-clip through road!
+      this._ring(_v, 0, k, 0.32, 1.45 + lvl * 0.25, 0.24, col, 0.58, 'ground', 0.24);
+      void slot;
     } else {
-      _v.copy(p); _v.y += 0.6;
+      _v.copy(p);
     }
-    this.add.spawn(_v.x, _v.y, _v.z, 0, 0, 0, 0.15, 4 + lvl, 2, hot, col, 1, 0, 0, 0);
+    this.add.spawn(_v.x, _v.y + 0.45, _v.z, 0, 0, 0, 0.12, 1.7 + lvl * 0.35, 0.6, hot, col, 0.42, 0, 0, 0);
     const vx = finite(k?.velocity?.x), vz = finite(k?.velocity?.z);
     for (let i = 0; i < 16 + lvl * 8; i++) {
       const a = Math.random() * Math.PI * 2, sp = rand(3, 8);
-      this.add.spawn(_v.x, _v.y, _v.z, vx * 0.7 + Math.cos(a) * sp, rand(1, 6), vz * 0.7 + Math.sin(a) * sp,
-        rand(0.25, 0.45), rand(0.3, 0.5), 0.05, hot, col, 1, 12, 2, Math.random() < 0.5 ? 1 : 0);
+      const ss = rand(0.22, 0.38);
+      this.add.spawn(_v.x, _v.y + Math.max(0.28, ss * 0.65), _v.z, vx * 0.7 + Math.cos(a) * sp, rand(1.4, 6.2), vz * 0.7 + Math.sin(a) * sp,
+        rand(0.22, 0.42), ss, 0.04, hot, col, 1, 12, 2, Math.random() < 0.75 ? 1 : 0, rand(-6, 6));
     }
   }
 
@@ -1093,7 +1170,7 @@ export class Effects {
     r.mat.uniforms.uThick.value = thick;
     r.mat.uniforms.uOpacity.value = 0;
     r.mesh.position.copy(p);
-    if (mode === 'ground') { r.mesh.position.y += 0.25; r.mesh.quaternion.setFromAxisAngle(_v2.set(1, 0, 0), -Math.PI / 2); }
+    if (mode === 'ground') { r.mesh.position.y += 0.08; r.mesh.quaternion.setFromAxisAngle(_v2.set(1, 0, 0), -Math.PI / 2); }
     r.mesh.scale.setScalar(Math.max(0.001, r0));
     r.mesh.visible = false;
   }
@@ -1155,12 +1232,12 @@ export class Effects {
   // ------------------------------------------------------------------ speed streaks
   _resetStreak(s, initial) {
     s.ang = Math.random() * Math.PI * 2;
-    s.k = rand(0.55, 1.05);
+    s.k = rand(0.80, 1.18); // strictly outer periphery so streaks NEVER cut across hero kart or road center!
     s.d = initial ? rand(3, 40) : rand(30, 45);
-    s.len = rand(3, 8);
-    s.w = rand(0.07, 0.16);
+    s.len = rand(3.5, 8.5);
+    s.w = rand(0.05, 0.11);
     s.spd = rand(40, 70);
-    s.bright = rand(0.4, 1);
+    s.bright = rand(0.35, 0.85);
     s.r = 0;
   }
 
@@ -1168,12 +1245,13 @@ export class Effects {
     let player = null;
     if (karts) for (const k of karts) if (k?.isPlayer) { player = k; break; }
     let target = 0;
-    if (player) {
+    const spd = player ? Math.abs(finite(player.speed)) : 0;
+    if (player && spd > 26) {
       if (finite(player.boostTimer) > 0) target = this._state(player).bigBoost ? 1 : 0.7;
       if (finite(player.starTimer) > 0) target = Math.max(target, 0.8);
-      if (Math.abs(finite(player.speed)) < 8) target *= 0.3;
     }
-    const rate = target > this.streakIntensity ? 6 : 2.5;
+    if (spd < 18) { this.streakIntensity = 0; this.streakMesh.visible = false; return; }
+    const rate = target > this.streakIntensity ? 6 : 7;
     this.streakIntensity += (target - this.streakIntensity) * Math.min(1, dt * rate);
     const cam = this.camera;
     if (this.streakIntensity < 0.01 || !cam?.isPerspectiveCamera) { this.streakMesh.visible = false; return; }
@@ -1225,7 +1303,7 @@ export class Effects {
     this.starGeo.dispose(); this.starMat.dispose(); this.starMesh.dispose?.();
     this.streakGeo.dispose(); this.streakMat.dispose();
     this.glowTex.dispose(); this.smokeTex.dispose();
-    this.skidGeo.dispose(); this.skidMat.dispose(); this.skidMesh.dispose?.();
+    this.skidGeo.dispose(); this.skidMat.dispose(); this.skidTex?.dispose?.(); this.skidMesh.dispose?.();
     this.moteGeo.dispose(); this.moteMat.dispose();
     this.kartState.clear();
   }

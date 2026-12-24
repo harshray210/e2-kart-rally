@@ -6,6 +6,9 @@ import { bus } from './events.js';
 import { TRACKS } from './config.js';
 import * as TX from './track-textures.js';
 import { createEnvironment } from './environment.js';
+import { getTirePBRMaps } from './hdr-env.js';
+import { getCC0Assets, clonePBR } from './cc0-assets.js';
+import { createPlanarReflector } from './planar-reflect.js';
 
 const N = 2000;                 // centerline samples
 const HALF_W = 12;              // road half width (roadWidth = 24)
@@ -236,7 +239,7 @@ export function createTrack(scene, renderer, trackId = 'palm_cove') {
 
   // Item box rows
   const itemBoxPositions = [];
-  const itemRowIdx = [1.25, 6.5, 9.2, 12.5, 16.4, 21.6].map(nearestToCP);
+  const itemRowIdx = [1.25, 6.5, 9.2, 12.5, 16.4, Math.min(21.6, CP.length - 2.4)].map(nearestToCP);
   for (const i of itemRowIdx) {
     for (const lat of [-8, -4, 0, 4, 8]) {
       itemBoxPositions.push(new THREE.Vector3(px[i] + rx[i] * lat, py[i] + 1.4, pz[i] + rz[i] * lat));
@@ -395,30 +398,117 @@ export function createTrack(scene, renderer, trackId = 'palm_cove') {
   };
   const mat = (m) => { disposables.push(m); if (m.map) disposables.push(m.map); return m; };
 
-  // Road surface: dark glossy tarmac for rich sunlit/sunset/neon sheen!
-  const asphaltTex = TX.makeAsphaltTexture();
-  const asphaltRough = TX.makeAsphaltRoughnessTexture();
-  disposables.push(asphaltRough);
-  const roadMat = mat(new THREE.MeshStandardMaterial({
+  // Road surface: REAL Poly Haven CC0 1K scanned asphalt PBR + crisp transparent painted lane markings overlay!
+  const cc0Asphalt = clonePBR('asphalt', 1, 1);
+  const asphaltTex = cc0Asphalt ? cc0Asphalt.map : TX.makeAsphaltTexture();
+  const asphaltRough = cc0Asphalt ? cc0Asphalt.roughnessMap : TX.makeAsphaltRoughnessTexture();
+  const asphaltNormal = cc0Asphalt ? cc0Asphalt.normalMap : TX.makeAsphaltNormalTexture();
+  if (cc0Asphalt) {
+    asphaltTex.repeat.set(2.2, 2.2);
+    asphaltRough.repeat.set(2.2, 2.2);
+    asphaltNormal.repeat.set(2.2, 2.2);
+  } else {
+    asphaltNormal.repeat.set(4, 4);
+  }
+  disposables.push(asphaltRough, asphaltNormal);
+  const roadMat = mat(new THREE.MeshPhysicalMaterial({
     map: asphaltTex,
     roughnessMap: asphaltRough,
-    color: THEME === 'night' ? 0xbfc8ee : THEME === 'sunset' ? 0xfff0e4 : 0xffffff,
-    roughness: THEME === 'night' ? 0.62 : 0.88,
-    metalness: THEME === 'night' ? 0.18 : 0.08,
-    envMapIntensity: THEME === 'night' ? 1.15 : 0.95,
+    normalMap: asphaltNormal,
+    normalScale: new THREE.Vector2(cc0Asphalt ? (THEME === 'night' ? 0.30 : 0.38) : (THEME === 'night' ? 0.09 : 0.12), cc0Asphalt ? (THEME === 'night' ? 0.30 : 0.38) : (THEME === 'night' ? 0.09 : 0.12)),
+    color: THEME === 'night' ? 0x242b40 : THEME === 'sunset' ? 0x383140 : 0x303642,
+    roughness: THEME === 'night' ? 0.50 : THEME === 'sunset' ? 0.72 : 0.86,
+    metalness: THEME === 'night' ? 0.06 : THEME === 'sunset' ? 0.04 : 0.0,
+    clearcoat: THEME === 'night' ? 0.28 : THEME === 'sunset' ? 0.16 : 0.0,
+    clearcoatRoughness: THEME === 'night' ? 0.18 : 0.26,
+    envMapIntensity: THEME === 'night' ? 0.22 : THEME === 'sunset' ? 0.22 : 0.18,
   }));
-  addMesh(extrude(0, N, () => [[-HALF_W, 0], [0, 0], [HALF_W, 0]], { across: [0, 0.5, 1], alongScale: 22, step: 1 }), roadMat, { name: 'road' });
-
-  // Glowing neon edge guide strips on Starvard night circuit (insane visibility & style!)
-  if (THEME === 'night') {
-    const neonL = mat(new THREE.MeshBasicMaterial({ color: 0x00f0ff, toneMapped: false }));
-    const neonR = mat(new THREE.MeshBasicMaterial({ color: 0xff4fd8, toneMapped: false }));
-    addMesh(extrude(0, N, () => [[-HALF_W - 0.15, 0.06], [-HALF_W + 0.18, 0.06]], { step: 2 }), neonL, { name: 'neonL' });
-    addMesh(extrude(0, N, () => [[HALF_W - 0.18, 0.06], [HALF_W + 0.15, 0.06]], { step: 2 }), neonR, { name: 'neonR' });
+  const roadGeo = extrude(0, N, () => [[-HALF_W, 0], [0, 0], [HALF_W, 0]], { across: [0, 0.5, 1], alongScale: 22, step: 1 });
+  addMesh(roadGeo, roadMat, { name: 'road' });
+  if (cc0Asphalt) {
+    const marksMat = mat(new THREE.MeshStandardMaterial({
+      map: TX.makeRoadMarkingsTexture(), transparent: true, depthWrite: false,
+      roughness: 0.72, metalness: 0.0, envMapIntensity: 0.22,
+      polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
+    }));
+    addMesh(extrude(0, N, () => [[-HALF_W, 0.012], [0, 0.012], [HALF_W, 0.012]], { across: [0, 0.5, 1], alongScale: 22, step: 1 }), marksMat, { name: 'roadMarkings' });
   }
 
-  // Curbs through corners (raised red/white rumble strips)
-  const curbMat = mat(new THREE.MeshStandardMaterial({ map: TX.makeCurbTexture(), roughness: 0.6 }));
+  // REAL-TIME PLANAR MIRROR REFLECTIONS on Starvard Night AND golden-hour rain puddles on E2 City Sunset!
+  let wetReflectMat = null;
+  let wetReflectMesh = null;
+  let roadReflector = null;
+  if (THEME === 'night' || THEME === 'sunset') {
+    if (THEME === 'night') {
+      const neonL = mat(new THREE.MeshBasicMaterial({ color: new THREE.Color(0x00f0ff).multiplyScalar(2.25), toneMapped: false }));
+      const neonR = mat(new THREE.MeshBasicMaterial({ color: new THREE.Color(0xff38c4).multiplyScalar(1.55), toneMapped: false }));
+      addMesh(extrude(0, N, () => [[-HALF_W + 1.2, 0.115], [-HALF_W + 1.75, 0.115]], { step: 2 }), neonL, { name: 'neonL' });
+      addMesh(extrude(0, N, () => [[HALF_W - 1.55, 0.11], [HALF_W - 1.05, 0.11]], { step: 2 }), neonR, { name: 'neonR' });
+    }
+
+    roadReflector = createPlanarReflector(renderer, { planeY: py[0] + 0.02, width: 640, height: 360, clipBias: 0.008 });
+    disposables.push(roadReflector);
+    const isNightR = THEME === 'night';
+
+    wetReflectMat = mat(new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uReflTex: { value: roadReflector.texture },
+        uReflMatrix: { value: roadReflector.textureMatrix },
+        uStrength: { value: isNightR ? 0.52 : 0.36 },
+      },
+      vertexShader: /* glsl */`
+        uniform mat4 uReflMatrix;
+        varying vec2 vUv;
+        varying vec3 vW;
+        varying vec4 vReflCoord;
+        void main() {
+          vUv = uv;
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vW = wp.xyz;
+          vReflCoord = uReflMatrix * wp;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }`,
+      fragmentShader: /* glsl */`
+        uniform float uTime;
+        uniform sampler2D uReflTex;
+        uniform float uStrength;
+        varying vec2 vUv;
+        varying vec3 vW;
+        varying vec4 vReflCoord;
+        float h21(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+        float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+          return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
+        void main() {
+          float p1 = vn(vec2(vW.x * 0.11, vW.z * 0.045));
+          float p2 = vn(vec2(vW.x * 0.28 + 5.1, vW.z * 0.12 - 2.3));
+          float puddle = smoothstep(uStrength > 0.45 ? 0.32 : 0.46, uStrength > 0.45 ? 0.72 : 0.78, p1 * 0.65 + p2 * 0.35);
+          float edgeFade = smoothstep(0.0, 0.08, vUv.x) * (1.0 - smoothstep(0.92, 1.0, vUv.x));
+          vec2 rip = vec2(
+            sin(vW.z * 2.4 + uTime * 3.0 + p2 * 6.28) * 0.0020,
+            cos(vW.x * 2.8 - uTime * 2.5 + p1 * 6.28) * 0.0012
+          );
+          vec2 rUv = clamp(vReflCoord.xy / max(vReflCoord.w, 1e-4) + rip, 0.002, 0.998);
+          vec3 mirror = min(max(vec3(0.0), texture2D(uReflTex, rUv).rgb), vec3(2.4));
+          vec3 V = normalize(cameraPosition - vW);
+          float fres = pow(1.0 - max(V.y, 0.0), 3.2);
+          float alpha = clamp((0.10 + 0.44 * fres) * (0.28 + 0.72 * puddle) * edgeFade, 0.0, uStrength);
+          gl_FragColor = vec4(mirror * 0.92, alpha);
+        }`,
+      transparent: true, depthWrite: false,
+      polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
+    }));
+    wetReflectMesh = addMesh(extrude(0, N, () => [[-HALF_W + 0.4, 0.022], [0, 0.022], [HALF_W - 0.4, 0.022]], { across: [0, 0.5, 1], alongScale: 18, step: 2 }), wetReflectMat, { name: 'wetReflect' });
+  }
+
+  // Curbs through corners (raised red/white rumble strips with molded groove normal + roughness maps)
+  const curbNorm = TX.makeCurbNormalTexture();
+  const curbRough = TX.makeCurbRoughnessTexture();
+  disposables.push(curbNorm, curbRough);
+  const curbMat = mat(new THREE.MeshStandardMaterial({
+    map: TX.makeCurbTexture(), normalMap: curbNorm, roughnessMap: curbRough,
+    normalScale: new THREE.Vector2(0.85, 0.85), roughness: 0.72, metalness: 0.04, envMapIntensity: 0.9,
+  }));
   const curbMask = new Uint8Array(N);
   for (let i = 0; i < N; i++) if (Math.abs(kS[i]) > 1 / 240 && bridge[i] < 0.2) {
     for (let k = -30; k <= 30; k++) curbMask[(i + k + N) % N] = 1;
@@ -432,14 +522,27 @@ export function createTrack(scene, renderer, trackId = 'palm_cove') {
   if (curbGeos.length) addMesh(mergeGeometries(curbGeos), curbMat, { name: 'curbs' });
   curbGeos.forEach((g) => g.dispose());
 
-  // Offroad bands (grass/sand/dusk turf) + bridge deck edge (concrete)
+  // Offroad bands (REAL Poly Haven CC0 grass PBR!) + bridge deck edge (REAL CC0 concrete PBR!)
+  const cc0Grass = clonePBR('grass', 1, 1);
+  const cc0Conc = clonePBR('concrete', 1, 1);
+  const grassNorm = cc0Grass ? cc0Grass.normalMap : TX.makeGrassNormalTexture();
+  const concreteNorm = cc0Conc ? cc0Conc.normalMap : TX.makeConcreteNormalTexture();
+  const concreteRough = cc0Conc ? cc0Conc.roughnessMap : TX.makeConcreteRoughnessTexture();
+  disposables.push(grassNorm, concreteNorm, concreteRough);
   const grassMat = mat(new THREE.MeshStandardMaterial({
-    map: TX.makeGrassTexture(),
-    color: THEME === 'night' ? 0x2f4d78 : THEME === 'sunset' ? 0xc0aa62 : 0xffffff,
-    roughness: 0.96,
+    map: cc0Grass ? cc0Grass.map : TX.makeGrassTexture(),
+    normalMap: grassNorm,
+    roughnessMap: cc0Grass ? cc0Grass.roughnessMap : null,
+    normalScale: new THREE.Vector2(cc0Grass ? 0.75 : 0.65, cc0Grass ? 0.75 : 0.65),
+    color: THEME === 'night' ? 0x1c345a : THEME === 'sunset' ? 0x6d913a : 0x4ab536,
+    roughness: 0.95,
+    envMapIntensity: 0.16,
   }));
   grassMat.map.repeat.set(1, 1);
-  const concreteMat = mat(new THREE.MeshStandardMaterial({ map: TX.makeConcreteTexture(), roughness: 0.9 }));
+  const concreteMat = mat(new THREE.MeshStandardMaterial({
+    map: cc0Conc ? cc0Conc.map : TX.makeConcreteTexture(), normalMap: concreteNorm, roughnessMap: concreteRough,
+    normalScale: new THREE.Vector2(cc0Conc ? 0.60 : 0.68, cc0Conc ? 0.60 : 0.68), roughness: 0.88, envMapIntensity: 0.55,
+  }));
   const bandGeos = [], deckGeos = [];
   for (const [a, b] of runs((i) => bridge[i] < 0.5, 5)) {
     bandGeos.push(extrude(a, b, (i) => [[HALF_W - 0.2, -0.03], [wallR[i] + 0.35, -0.03]], { acrossScale: 6, alongScale: 6 }));
@@ -473,15 +576,25 @@ export function createTrack(scene, renderer, trackId = 'palm_cove') {
   const typeR = barrierType(1), typeL = barrierType(-1);
 
   const wallTex = TX.makeBarrierTexture();
-  const wallMat = mat(new THREE.MeshStandardMaterial({
+  const wallNorm = TX.makeBarrierNormalTexture();
+  const wallRough = TX.makeBarrierRoughnessTexture();
+  disposables.push(wallNorm, wallRough);
+  const wallMat = mat(new THREE.MeshPhysicalMaterial({
     map: wallTex,
-    roughness: THEME === 'night' ? 0.35 : 0.52,
+    normalMap: wallNorm,
+    roughnessMap: wallRough,
+    normalScale: new THREE.Vector2(0.65, 0.65),
+    roughness: THEME === 'night' ? 0.38 : 0.48,
+    metalness: 0.22,
+    clearcoat: 0.45,
+    clearcoatRoughness: 0.28,
+    envMapIntensity: THEME === 'night' ? 1.25 : 0.95,
     emissive: THEME === 'night' ? 0x223366 : 0x000000,
     emissiveMap: THEME === 'night' ? wallTex : null,
     emissiveIntensity: THEME === 'night' ? 0.45 : 0,
   }));
-  const wallTopMat = mat(new THREE.MeshStandardMaterial({ color: 0xf2f2f2, roughness: 0.5 }));
-  const railMat = mat(new THREE.MeshStandardMaterial({ map: TX.makeRailTexture(), roughness: 0.45 }));
+  const wallTopMat = mat(new THREE.MeshStandardMaterial({ color: 0xcbd4de, roughness: 0.58, metalness: 0.06, envMapIntensity: 0.55 }));
+  const railMat = mat(new THREE.MeshStandardMaterial({ map: TX.makeRailTexture(), normalMap: wallNorm, normalScale: new THREE.Vector2(0.35, 0.35), roughness: 0.56, metalness: 0.08, envMapIntensity: 0.65 }));
   const WALL_H = 1.25, WALL_T = 0.7, TEX_LEN = 9.6;
   const vMap = (y) => (y + 0.05) / (WALL_H + 0.05);
   const wallFaces = [], wallTops = [], railFaces = [];
@@ -492,14 +605,23 @@ export function createTrack(scene, renderer, trackId = 'palm_cove') {
       const faces = kind === 'wall' ? wallFaces : railFaces;
       const bottom = kind === 'rail' ? -2.4 : -1.5;
       const h = kind === 'rail' ? 1.1 : WALL_H;
+      const ov = kind === 'rail' ? 0.10 : 0.0; // solid overhanging coping lip kills bridge sawtooth edge!
       for (const [a, b] of runs((i) => typ[i] === kind, 4)) {
         if (side > 0) {
           faces.push(extrude(a, b, (i) => [[W[i], bottom], [W[i], h]], { across: [vMap(bottom), vMap(h)], alongScale: TEX_LEN, alongSign: -1, swap: true }));
-          wallTops.push(extrude(a, b, (i) => [[W[i], h], [W[i] + WALL_T, h]], { across: [0, 1], alongScale: TEX_LEN }));
+          wallTops.push(extrude(a, b, (i) => [[W[i] - ov, h + (ov ? 0.06 : 0)], [W[i] + WALL_T + ov, h + (ov ? 0.06 : 0)]], { across: [0, 1], alongScale: TEX_LEN }));
+          if (ov) {
+            wallTops.push(extrude(a, b, (i) => [[W[i] - ov, h - 0.10], [W[i] - ov, h + 0.06]], { across: [0, 1], alongScale: TEX_LEN, alongSign: -1, swap: true }));
+            wallTops.push(extrude(a, b, (i) => [[W[i] + WALL_T + ov, h + 0.06], [W[i] + WALL_T + ov, h - 0.10]], { across: [0, 1], alongScale: TEX_LEN, swap: true }));
+          }
           faces.push(extrude(a, b, (i) => [[W[i] + WALL_T, h], [W[i] + WALL_T, bottom]], { across: [vMap(h), vMap(bottom)], alongScale: TEX_LEN, swap: true }));
         } else {
           faces.push(extrude(a, b, (i) => [[-W[i] - WALL_T, bottom], [-W[i] - WALL_T, h]], { across: [vMap(bottom), vMap(h)], alongScale: TEX_LEN, alongSign: -1, swap: true }));
-          wallTops.push(extrude(a, b, (i) => [[-W[i] - WALL_T, h], [-W[i], h]], { across: [0, 1], alongScale: TEX_LEN }));
+          wallTops.push(extrude(a, b, (i) => [[-W[i] - WALL_T - ov, h + (ov ? 0.06 : 0)], [-W[i] + ov, h + (ov ? 0.06 : 0)]], { across: [0, 1], alongScale: TEX_LEN }));
+          if (ov) {
+            wallTops.push(extrude(a, b, (i) => [[-W[i] - WALL_T - ov, h - 0.10], [-W[i] - WALL_T - ov, h + 0.06]], { across: [0, 1], alongScale: TEX_LEN, alongSign: -1, swap: true }));
+            wallTops.push(extrude(a, b, (i) => [[-W[i] + ov, h + 0.06], [-W[i] + ov, h - 0.10]], { across: [0, 1], alongScale: TEX_LEN, swap: true }));
+          }
           faces.push(extrude(a, b, (i) => [[-W[i], h], [-W[i], bottom]], { across: [vMap(h), vMap(bottom)], alongScale: TEX_LEN, swap: true }));
         }
       }
@@ -516,8 +638,14 @@ export function createTrack(scene, renderer, trackId = 'palm_cove') {
   // Tire stacks (instanced) — inner face sits exactly on the collision line.
   {
     const TR = 0.9;
-    const tireGeo = new THREE.CylinderGeometry(TR, TR, 0.42, 14, 1);
-    const tireMat = mat(new THREE.MeshStandardMaterial({ roughness: 0.8 }));
+    // Real hollow stacked rubber tire (TorusGeometry replaces solid poker-chip cylinder!)
+    const tireGeo = new THREE.TorusGeometry(TR * 0.62, TR * 0.36, 10, 18);
+    tireGeo.rotateX(Math.PI / 2);
+    const tpbr = getTirePBRMaps();
+    const tireMat = mat(new THREE.MeshStandardMaterial({
+      normalMap: tpbr.normalMap, roughnessMap: tpbr.roughnessMap,
+      normalScale: new THREE.Vector2(0.75, 0.75), roughness: 0.92, metalness: 0.02, envMapIntensity: 0.25,
+    }));
     const places = [];
     for (const side of [1, -1]) {
       const typ = side > 0 ? typeR : typeL;
@@ -541,7 +669,7 @@ export function createTrack(scene, renderer, trackId = 'palm_cove') {
     for (const p of places) {
       for (let l = 0; l < 3; l++) {
         m4.makeRotationY(p.stack * 0.7 + l);
-        m4.setPosition(p.x, p.y + 0.21 + l * 0.44, p.z);
+        m4.setPosition(p.x, p.y + 0.32 + l * 0.62, p.z);
         im.setMatrixAt(n, m4);
         im.setColorAt(n, l === 1 ? colors[(p.stack % 2) * 2] : (l === 0 ? dark : colors[1]));
         n++;
@@ -557,7 +685,13 @@ export function createTrack(scene, renderer, trackId = 'palm_cove') {
   // Bridge piers
   {
     const pierGeo = new THREE.BoxGeometry(1, 1, 1);
-    const pierMat = mat(new THREE.MeshStandardMaterial({ color: 0xd9d4c7, roughness: 0.85 }));
+    const pierNorm = TX.makeConcreteNormalTexture();
+    const pierRough = TX.makeConcreteRoughnessTexture();
+    disposables.push(pierNorm, pierRough);
+    const pierMat = mat(new THREE.MeshStandardMaterial({
+      color: 0xd9d4c7, normalMap: pierNorm, roughnessMap: pierRough,
+      normalScale: new THREE.Vector2(0.35, 0.35), roughness: 0.88, metalness: 0.02, envMapIntensity: 0.42,
+    }));
     const mats = [];
     for (const [a, b] of bridgeRuns) {
       const span = Math.round(26 / ds);
@@ -585,15 +719,31 @@ export function createTrack(scene, renderer, trackId = 'palm_cove') {
   const boostMat = mat(new THREE.MeshBasicMaterial({
     map: boostTex, toneMapped: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
   }));
+  // 3D beveled boost-pad metal housing with inset animated glowing plasma chevrons!
   boostMat.color.setScalar(THEME === 'night' ? 1.65 : 1.38);
   {
-    const geos = boostPads.map((p) => extrude(p.s0, p.s0 + p.len, () => [[p.lat - p.hw, 0.04], [p.lat + p.hw, 0.04]], { across: [0, 1], alongScale: p.len * ds / 2 }));
+    const geos = boostPads.map((p) => extrude(p.s0, p.s0 + p.len, () => [[p.lat - p.hw + 0.14, 0.085], [p.lat + p.hw - 0.14, 0.085]], { across: [0, 1], alongScale: p.len * ds / 2 }));
     addMesh(mergeGeometries(geos), boostMat, { name: 'boostPads' });
     geos.forEach((g) => g.dispose());
+
+    const frameMat = mat(new THREE.MeshStandardMaterial({ color: 0x222a3a, roughness: 0.32, metalness: 0.78, envMapIntensity: 1.15 }));
+    const frameGeos = [];
+    for (const p of boostPads) {
+      const f = p.hw + 0.22;
+      frameGeos.push(extrude(p.s0 - 0.15, p.s0 + p.len + 0.15, () => [[p.lat - f, 0.0], [p.lat - p.hw + 0.14, 0.10], [p.lat - p.hw + 0.14, 0.05]], { across: [0, 0.5, 1] }));
+      frameGeos.push(extrude(p.s0 - 0.15, p.s0 + p.len + 0.15, () => [[p.lat + p.hw - 0.14, 0.05], [p.lat + p.hw - 0.14, 0.10], [p.lat + f, 0.0]], { across: [0, 0.5, 1] }));
+    }
+    addMesh(mergeGeometries(frameGeos), frameMat, { cast: false, name: 'boostPadFrames' });
+    frameGeos.forEach((g) => g.dispose());
   }
   {
-    const rampMat = mat(new THREE.MeshStandardMaterial({ map: TX.makeRampTexture(), roughness: 0.5, side: THREE.DoubleSide }));
-    const sideMat = mat(new THREE.MeshStandardMaterial({ color: 0xffc21a, roughness: 0.6, side: THREE.DoubleSide }));
+    const rampNorm = TX.makeBarrierNormalTexture();
+    disposables.push(rampNorm);
+    const rampMat = mat(new THREE.MeshStandardMaterial({
+      map: TX.makeRampTexture(), normalMap: rampNorm, normalScale: new THREE.Vector2(0.28, 0.28),
+      roughness: 0.42, metalness: 0.14, envMapIntensity: 0.72, side: THREE.DoubleSide,
+    }));
+    const sideMat = mat(new THREE.MeshStandardMaterial({ color: 0xffc21a, roughness: 0.48, metalness: 0.18, envMapIntensity: 0.65, side: THREE.DoubleSide }));
     const tops = [], sides = [];
     for (const r of ramps) {
       const hAt = (ii) => r.h * clamp((ii - r.s0) / r.len, 0, 1);
@@ -665,7 +815,11 @@ export function createTrack(scene, renderer, trackId = 'palm_cove') {
     const bannerTex = TX.makeBannerTexture('E2 KART RALLY');
     disposables.push(bannerTex);
     const beamSide = mat(new THREE.MeshStandardMaterial({ color: 0x9c1622, roughness: 0.32, metalness: 0.25 }));
-    const bannerMat = mat(new THREE.MeshStandardMaterial({ map: bannerTex, roughness: 0.32, metalness: 0.08, emissiveMap: bannerTex, emissive: 0x553311, emissiveIntensity: 0.38 }));
+    const bannerMat = mat(new THREE.MeshStandardMaterial({
+      map: bannerTex, roughness: 0.34, metalness: 0.10, emissiveMap: bannerTex,
+      emissive: THEME === 'night' ? 0xffddaa : 0x553311,
+      emissiveIntensity: THEME === 'night' ? 1.15 : 0.35,
+    }));
     const beamGeo = new THREE.BoxGeometry(span, 3.6, 1.6);
     const trimGeo = new THREE.BoxGeometry(span + 0.4, 0.28, 1.85);
     disposables.push(beamGeo, trimGeo);
@@ -687,7 +841,7 @@ export function createTrack(scene, renderer, trackId = 'palm_cove') {
     const lampGeo = new THREE.SphereGeometry(0.64, 20, 14);
     disposables.push(lampGeo);
     for (let k = 0; k < 3; k++) {
-      const lm = mat(new THREE.MeshStandardMaterial({ color: 0x331111, emissive: 0x000000, roughness: 0.18, metalness: 0.1 }));
+      const lm = mat(new THREE.MeshStandardMaterial({ color: 0x6b1d1d, emissive: 0x3b0b0b, emissiveIntensity: 0.55, roughness: 0.10, metalness: 0.15, envMapIntensity: 1.4 }));
       const lamp = new THREE.Mesh(lampGeo, lm);
       lamp.position.set((k - 1) * 2.15, 8.35, -0.95);
       g.add(lamp); lamps.push(lm);
@@ -818,10 +972,26 @@ export function createTrack(scene, renderer, trackId = 'palm_cove') {
     },
     setShadowFocus(v) { env.setShadowFocus(v); },
     setShadowQuality(mode) { env.setShadowQuality(mode); },
+    setReflectionsEnabled(v) {
+      if (roadReflector) roadReflector.setEnabled(v);
+      env.setReflectionsEnabled?.(v);
+    },
+    setReflectionSize(w, h) {
+      if (roadReflector) roadReflector.setSize(w, h);
+      env.setReflectionSize?.(w, h);
+    },
+    updateReflections(scn, cam, focusKart) {
+      if (roadReflector && wetReflectMesh) {
+        if (focusKart && focusKart.position) roadReflector.setPlaneY(focusKart.position.y + 0.02);
+        roadReflector.render(scn, cam, [wetReflectMesh]);
+      }
+      env.updateReflections?.(scn, cam, wetReflectMesh ? [wetReflectMesh] : []);
+    },
     update(dt, time) {
       try {
         const tt = typeof time === 'number' ? time : 0;
         boostTex.offset.y = -((tt * 1.6) % 1);
+        if (wetReflectMat) wetReflectMat.uniforms.uTime.value = tt;
         if (lampTimer > 0) { lampTimer -= dt || 0; if (lampTimer <= 0) setLamps(0, 0); }
         env.update(dt || 0, tt);
       } catch (e) { /* never throw in the frame loop */ }
